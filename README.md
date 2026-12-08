@@ -1,12 +1,14 @@
 # SDNE to SDGO Unit Pack Exporter
 
-将用户本机合法持有的未加密 SD2（SD Gundam Next Evolution）客户端资源，直接提取并转换为兼容 [SDGO-Mod-Framework](https://github.com/crabsatellite/SDGO-Mod-Framework)（及 `SDGO Mod Manager`「机体导入」面板）的一代 `.sdunit.zip` 机体包或批量发行包。
+在本机读取用户自行准备的 SD2（SD Gundam Next Evolution）客户端中的未加密资源，将其转换为兼容 [SDGO-Mod-Framework](https://github.com/crabsatellite/SDGO-Mod-Framework)（及 `SDGO Mod Manager`「机体导入」面板）的一代 `.sdunit.zip` 机体包或批量导入包。
+
+万代南梦宫韩国曾在 SD2 运营期间通过官网向玩家提供 PC 客户端下载。工具直接解析客户端中原本未加密的资源，读取过程无需解密或绕过访问保护。 [当年的客户端下载公告](https://www.inven.co.kr/webzine/news/?news=135201&site=marvel)
 
 ## 准备与环境要求
 
 1. **Python 环境**：Python 3.11+、`numpy`、`Pillow`
 2. **三个本机输入目录**（均由用户自行准备）：
-   - `<path/to/sdne-client>`：已提取的未加密 SD2 客户端根目录（内含 `Assets/Asset*`）
+   - `<path/to/sdne-client>`：SD2 客户端根目录（内含 `Assets/Asset*` 中的未加密资源）
    - `<path/to/sdgo-client>`：兼容的一代客户端目录（内含 `GPackData.zpk`，用于一代骨架/基础动作参照与依赖闭环自检）
    - `<path/to/SDGO-Mod-Framework>`：`SDGO-Mod-Framework` 仓库检出目录（提供二进制编码、图标渲染与上传包校验接口）
 3. **输出目录**：选择一个尚不存在、且位于本仓库与上述输入目录之外的新路径 `<path/to/output-dir>`。
@@ -43,8 +45,10 @@ python -B -m sdne_export units `
 3. 把 `<path/to/sdne-units-out>/<UnitID>_<family_key>.sdunit.zip` 拖入上传区，或点击 **「选择文件并解析」**：工具会自动识别 `sdgo.unit-project` 声明、形态配置、武器数值与展示图标。
 4. *（可选预览）* 点击 **「保存草稿」** → **「准备测试预览环境」** → **「启动测试客户端试看」**，可在独立测试视图确认模型与图标效果。
 5. 核对商城与扭蛋预览后，勾选 **「我已核对本版本生成的商城图标。」** 与 **「我已核对本版本生成的扭蛋图标。」**，点击 **「保存草稿」** → **「确认并导入」**：
-   - 连库模式下直接写入数据库定义，之后可下载玩家客户端包分发，或在客户端打开 **「游戏功能 → 导入功能扩展包」** 安装，再进游戏商城／扭蛋配置上架或获取。
+   - 连库模式下直接写入数据库定义，之后可下载玩家客户端包，或在客户端打开 **「游戏功能 → 导入功能扩展包」** 安装，再进游戏商城／扭蛋配置上架或获取。
    - 离线模式下会更新工作区目录并开放 **「下载玩家客户端包」** 与 **「下载服务端计划」**。
+
+如需向其他玩家分发导出包，请确认你有权分发包内的游戏资源。
 
 ## 进阶：批量整包生成与批量阵容应用（`batch` 子命令）
 

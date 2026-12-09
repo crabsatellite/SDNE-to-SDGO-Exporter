@@ -15,11 +15,7 @@ import time
 import numpy as np
 
 from owner.maps import ani_format, mod_format, txr_format
-from owner.units import codec
-try:
-    from owner.units import model_audio_events
-except ImportError:
-    from . import model_audio_events
+from owner.units import codec, model_audio_events
 from owner.units.assets import Baseline
 from owner.units.effect_resources import texture_carriers
 from owner.units.repository import ITEM_COLUMNS, UNIT_COLUMNS, WEAPON_COLUMNS

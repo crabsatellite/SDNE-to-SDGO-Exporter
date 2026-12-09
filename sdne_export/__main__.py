@@ -10,14 +10,48 @@ from tempfile import TemporaryDirectory
 from .source_archive import DEFAULT_PROFILE, DEFAULT_ROSTER
 
 REPO = Path(__file__).resolve().parents[1]
+MIN_FRAMEWORK_VERSION = (1, 16, 89)
+
+
+def _parse_version(text: str) -> tuple[int, int, int]:
+    parts = text.strip().split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        raise RuntimeError(f"Invalid SDGO-Mod-Framework VERSION {text!r}: refusing export.")
+    return tuple(int(p) for p in parts)
 
 
 def _attach_framework(framework: Path) -> Path:
     fw = framework.resolve(strict=True)
-    if not (fw / "owner" / "units" / "assets.py").is_file() or not (fw / "owner" / "maps" / "mod_format.py").is_file():
+    ver_file = fw / "VERSION"
+    if (
+        not ver_file.is_file()
+        or not (fw / "owner" / "units" / "assets.py").is_file()
+        or not (fw / "owner" / "maps" / "mod_format.py").is_file()
+    ):
         raise ValueError(f"Select an SDGO-Mod-Framework checkout: {fw}")
+    ver_text = ver_file.read_text(encoding="utf-8").strip()
+    if _parse_version(ver_text) < MIN_FRAMEWORK_VERSION:
+        raise RuntimeError(
+            f"Outdated SDGO-Mod-Framework protocol ({ver_text} < 1.16.89): refusing export without fallback. "
+            "Update SDGO-Mod-Framework to >= 1.16.89 first."
+        )
     if str(fw) not in sys.path:
         sys.path.insert(0, str(fw))
+    try:
+        from owner.units import assets, codec, model_audio_events, project  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError(
+            "Outdated or incomplete SDGO-Mod-Framework protocol (< 1.16.89 / unit-project v2): refusing export without fallback."
+        ) from exc
+    if (
+        "bullet_effect" not in codec.WEAPON_FIELDS
+        or "fire_sound" not in codec.WEAPON_FIELDS
+        or "skill" not in assets.RECORD_FILES
+        or 2 not in getattr(project, "SUPPORTED_SCHEMA_VERSIONS", ())
+    ):
+        raise RuntimeError(
+            "Outdated or incomplete SDGO-Mod-Framework protocol (< 1.16.89 / unit-project v2): refusing export without fallback."
+        )
     return fw
 
 

@@ -611,7 +611,7 @@ def build_sdunit_archives(
         bprof = fam.get("behavior_profile") or ("native-single-form-v1" if len(fam["forms"]) == 1 else "native-linked-forms-v1")
         proj_doc = {
             "protocol": "sdgo.unit-project",
-            "schema_version": 1,
+            "schema_version": 2,
             "name": fam["name_cn"][:48],
             "project_key": fam["family_key"],
             "metadata": unit_project.normalize_metadata({
@@ -651,8 +651,8 @@ def build_sdunit_archives(
         raw_zip = buf.getvalue()
         zip_name = f"{fam['root_unit_id']}_{fam['family_key']}.sdunit.zip"
         inspected = archive.inspect_upload(zip_name, raw_zip, baseline)
-        if inspected.get("project") is None:
-            raise ValueError(f"{zip_name} did not parse as a valid sdgo.unit-project package")
+        if inspected.get("project") is None or inspected["project"].get("schema_version") != 2:
+            raise ValueError(f"{zip_name} did not validate as a strict sdgo.unit-project schema_version=2 package")
         if inspected["external_refs"]:
             raise ValueError(f"{zip_name} has unresolved external_refs: {inspected['external_refs'][:5]}")
         (out_dir / zip_name).write_bytes(raw_zip)

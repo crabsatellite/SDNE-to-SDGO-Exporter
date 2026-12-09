@@ -14,11 +14,7 @@ import numpy as np
 from PIL import Image
 
 from owner.maps import ani_format, mod_format, txr_format
-from owner.units import codec
-try:
-    from owner.units import model_audio_events
-except ImportError:
-    from . import model_audio_events
+from owner.units import codec, model_audio_events
 from owner.units.assets import Baseline, _image_to_png
 from owner.units.effect_resources import inspect_texture, texture_carriers
 
@@ -1241,32 +1237,15 @@ def patch_weapon_effects(
     bindings: dict,
 ) -> bytes:
     """Clone a stock 1871-byte weapon row and apply ported ZFX, 3D projectile MOD, and ZSD paths."""
-    if "bullet_effect" in codec.WEAPON_FIELDS:
-        fields: dict[str, object] = {"WeaponNo": new_weapon_id}
-        for key, fname in (
-            ("z164", "bullet_effect"),
-            ("z224", "hit_effect"),
-            ("s288", "hit_sound"),
-            ("m348", "projectile_model"),
-            ("s1465", "fire_sound"),
-        ):
-            val = bindings.get(key)
-            if val:
-                fields[fname] = val
-        return codec.patch_weapon(raw, fields)
-
-    buf = bytearray(raw)
-    for key, off, cap in (
-        ("z164", 164, 60),
-        ("z224", 224, 60),
-        ("s288", 288, 60),
-        ("m348", 348, 60),
-        ("s1465", 1465, 100),
+    fields: dict[str, object] = {"WeaponNo": new_weapon_id}
+    for key, fname in (
+        ("z164", "bullet_effect"),
+        ("z224", "hit_effect"),
+        ("s288", "hit_sound"),
+        ("m348", "projectile_model"),
+        ("s1465", "fire_sound"),
     ):
         val = bindings.get(key)
         if val:
-            enc = str(val).replace("/", "\\").encode("utf-16-le")
-            if len(enc) >= cap:
-                raise ValueError(f"Weapon resource path exceeds {cap} bytes: {val!r}")
-            buf[off : off + cap] = enc.ljust(cap, b"\0")
-    return codec.patch_weapon(bytes(buf), {"WeaponNo": new_weapon_id})
+            fields[fname] = val
+    return codec.patch_weapon(raw, fields)

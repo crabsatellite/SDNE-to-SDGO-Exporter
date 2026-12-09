@@ -43,6 +43,9 @@ def _banned_tokens() -> tuple[str, ...]:
 
 
 def verify_repository_boundary() -> None:
+    assert not (REPO / "sdne_export" / "model_audio_events.py").exists(), (
+        "Local fallback copy of model_audio_events.py is forbidden"
+    )
     tokens = [t.lower() for t in _banned_tokens()]
     for path in sorted(REPO.rglob("*")):
         if not path.is_file():
@@ -216,6 +219,23 @@ def verify_synthetic_conversion(framework: Path) -> None:
     assert abs(sx - 0.12) < 1e-5 and abs(sy - 0.12) < 1e-5 and abs(sz - 0.12) < 1e-5
 
 
+def verify_protocol_gate(tmp_root: Path) -> None:
+    from sdne_export.__main__ import _attach_framework
+
+    old_fw = tmp_root / "old_framework"
+    (old_fw / "owner" / "units").mkdir(parents=True)
+    (old_fw / "owner" / "maps").mkdir(parents=True)
+    (old_fw / "VERSION").write_text("1.16.88\n", encoding="utf-8")
+    (old_fw / "owner" / "units" / "assets.py").write_text("", encoding="utf-8")
+    (old_fw / "owner" / "maps" / "mod_format.py").write_text("", encoding="utf-8")
+    try:
+        _attach_framework(old_fw)
+    except RuntimeError as exc:
+        assert "Outdated SDGO-Mod-Framework protocol" in str(exc)
+    else:
+        raise AssertionError("Outdated framework (< 1.16.89) was not rejected")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--framework", required=True, type=Path)
@@ -226,7 +246,9 @@ def main() -> None:
 
     verify_repository_boundary()
     with TemporaryDirectory(prefix="sdne-exporter-smoke-") as tmp:
-        verify_source_scope(Path(tmp))
+        tmp_root = Path(tmp)
+        verify_source_scope(tmp_root)
+        verify_protocol_gate(tmp_root)
     verify_synthetic_conversion(framework)
     print("SMOKE_OK")
 

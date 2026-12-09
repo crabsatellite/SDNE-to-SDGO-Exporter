@@ -10,7 +10,7 @@
 2. **三个本机输入目录**（均由用户自行准备）：
    - `<path/to/sdne-client>`：SD2 客户端根目录（内含 `Assets/Asset*` 中的未加密资源）
    - `<path/to/sdgo-client>`：兼容的一代客户端目录（内含 `GPackData.zpk`，用于一代骨架/基础动作参照与依赖闭环自检）
-   - `<path/to/SDGO-Mod-Framework>`：`SDGO-Mod-Framework` 仓库检出目录（提供二进制编码、图标渲染与上传包校验接口）
+   - `<path/to/SDGO-Mod-Framework>`：`SDGO-Mod-Framework` **`v1.16.89` 或更高版本**仓库检出目录（提供 `sdgo.unit-project` v2 校验、武器音效/特效编解码、`.mod` 动作音效校验与图标渲染接口；版本低于 `1.16.89` 将直接拒绝导出，无降级回退）
 3. **输出目录**：选择一个尚不存在、且位于本仓库与上述输入目录之外的新路径 `<path/to/output-dir>`。
 
 ```powershell
@@ -34,13 +34,13 @@ python -B -m sdne_export units `
 ```
 
 每个 `.sdunit.zip` 默认已完整打包，导入前无需手工补表：
-- 内置 `SDGO-Mod-Framework` 标准 `project.json`（`sdgo.unit-project` v1）：预填全部 48 项机体服务端定义、23 项武器定义、机库根形态、`native-single-form-v1` / `native-linked-forms-v1` 变形类型、永久物品模板及商城「性能／使用」说明文字；
+- 内置 `SDGO-Mod-Framework >= 1.16.89` 标准 `project.json`（`sdgo.unit-project` **`schema_version: 2`**，低于 `1.16.89` 的旧版管理器将直接拒绝导入）：预填全部 48 项机体服务端定义、23 项武器定义、机库根形态、`native-single-form-v1` / `native-linked-forms-v1` 变形类型、永久物品模板及商城「性能／使用」说明文字；
 - 内置自动渲染好的商城与扭蛋 PNG 图标；
-- 全量 `.mod`、`.ani`、`.txr`、`.spr`、`.zfx`、`.zsd` 已通过框架 `archive.inspect_upload` 校验，保证内部资源闭环且 `external_refs` 为空。
+- 全量 `.mod`（含 `CFrameEventSys` `cmd=11` 3D 音效事件槽校验）、`.ani`、`.txr`、`.spr`、`.zfx`、`.zsd`（44.1 kHz 单声道非静音 PCM16 WAV）与 5 项武器音效/特效资源已通过框架 `archive.inspect_upload` 严格闭环校验，`external_refs` 必须为空，任何缺项或损坏均不允许导出/导入。
 
 ## 第二步：将 `.sdunit.zip` 导入一代客户端／服务端（`SDGO Mod Manager`）
 
-1. 打开 `SDGO Mod Manager.exe`，进入左侧 **「机体导入」** 面板。
+1. 启动 **`SDGO Mod Manager.exe`（须 `v1.16.89` 或更高版本）**，进入左侧 **「机体导入」** 面板（旧版本管理器会直接拒绝导入 `schema_version: 2` `.sdunit.zip`）。
 2. 展开顶部配置卡片，填写 **「配套客户端目录」** 与 **「WorldServer INI」**（仅生成离线客户端／服务端发布物时可留空 `WorldServer INI`，并在左下角 **「开发者选项」** 中指定原生定义快照目录），点击 **「保存位置设置」**。
 3. 把 `<path/to/sdne-units-out>/<UnitID>_<family_key>.sdunit.zip` 拖入上传区，或点击 **「选择文件并解析」**：工具会自动识别 `sdgo.unit-project` 声明、形态配置、武器数值与展示图标。
 4. *（可选预览）* 点击 **「保存草稿」** → **「准备测试预览环境」** → **「启动测试客户端试看」**，可在独立测试视图确认模型与图标效果。
@@ -70,7 +70,7 @@ python -B -m sdne_export batch `
 - 本仓库仅包含 Python 转换代码、兼容索引校验元数据（`sdne_export/profiles/` 中的文件尺寸/SHA-256 校验表与结构化槽位清单）、说明文档和自制合成测试。**仓库不包含任何第三方受版权保护的模型、贴图、动作、音频或游戏客户端文件。**
 - 源文件读取器 `VerifiedAssetIndex` 仅接受兼容索引中登记的未加密资源格式：标准 `TRIPACK1` gzip 封装、`VBIN` 模型与动画、`.dds` 贴图、`.mp3`/`.wav` 音频、XML 材质清单及版本 0 明文数据表；不接触任何加密文件格式，也不包含任何逆向补丁或解密逻辑。
 - 读取前会核验符号链接/重解析点、文件长度与 SHA-256，并对 `0xF9 0xF8` 加密表头、`MZ` 可执行程序及索引外文件显式拒绝。
-- 目标一代客户端校验、打包与工作区导入流程全部委托给 `--framework` 指向的公开 `SDGO-Mod-Framework` 接口。
+- 目标一代客户端校验、打包与工作区导入流程全部委托给 `--framework` 指向的公开 `SDGO-Mod-Framework >= 1.16.89` 接口；导出器不内置旧协议或兼容回退代码，版本或闭环校验不通过时一律失败中止（Fail-Closed）。
 
 ## 自制样例验证
 

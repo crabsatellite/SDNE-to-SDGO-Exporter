@@ -174,9 +174,9 @@ class Presentation(unittest.TestCase):
                 "atk01_stay1", clips, states, {}, 1, 2, True,
             ), ("own", None))
         clips.update({"Skill_01_01": None, "Skill_01_02": None})
-        self.assertEqual(compiler._action_source(
-            "atk01_dash02", clips, states, {}, 1, 2, False,
-        ), (None, "Skill_01_02"))
+        # A chase ending in 02 is not evidence for the second part of Skill_01.
+        with self.assertRaisesRegex(ValueError, "No verified source"):
+            compiler._action_source("atk01_dash02", clips, states, {}, 1, 2, False)
 
     def test_layered_victory_replaces_stock_and_preserves_commands(self):
         events = timeline("sdrs/old.zsd", [4, 11])
@@ -236,8 +236,9 @@ class WeaponAudio(unittest.TestCase):
         self.assertIsNone(compiler._attack_binding("atk0_stay01", slots))
         self.assertIs(compiler._attack_binding("atk04_jump", slots), slots[4])
         clips = dict.fromkeys(("Idle_01", "Skill_01", "Skill_02_01", "Skill_05"))
-        self.assertEqual(compiler._pick_clip_for_action("atk0_stay02_1", clips), "Skill_02_01")
-        self.assertEqual(compiler._pick_clip_for_action("atk0_stay05", clips), "Skill_05")
+        for action in ("atk0_stay02_1", "atk0_stay05"):
+            with self.assertRaisesRegex(ValueError, "No verified source"):
+                compiler._pick_clip_for_action(action, clips)
 
     def test_same_frame_different_sounds_round_trip(self):
         events = compiler._replace_audio(None, {"sdrs/a.zsd": {5, 10}, "sdrs/b.zsd": {5}})
@@ -273,21 +274,18 @@ class EquipmentPresentation(unittest.TestCase):
             self.assertAlmostEqual(body.ambient[1] / body.ambient[2], 2.)
             self.assertEqual(edge.emissive, glow)
 
-    def test_extra_bank_matches_attachment_and_jump_keeps_attack(self):
-        slot3 = {"range_type": 2, "sound_class": "launcher"}
-        rec = struct.pack("<iif8i", -1, 6, 0., *([0] * 8)) + mod.encode_wstr("Launcher", 128)
-        events = mod.FrameEvents(resources=[], frames=[(5, [rec])])
-        anim = mod.Animation(name="atk05_stay", anim_file="test.ani", events=events, events_flag=1)
-        unit = bytearray(4976)
-        unit[0x902+400:0x902+600] = mod.encode_wstr("launcher", 200)
-        bindings = compiler._bind_attack_variants(mod.ModFile(animations=[anim]), bytes(unit), {3: slot3})
-        self.assertEqual(bindings[5]["source_slot"], 3)
+    def test_extra_bank_uses_explicit_owner_and_jump_keeps_attack(self):
+        binding = {"range_type": 2, "sound_class": "launcher", "native_actions": {"banks": [5]}}
+        slots = {3: binding}
+        self.assertIs(compiler._attack_binding("atk05_jump", slots), binding)
+        self.assertIsNone(compiler._attack_binding("atk03_stay", slots))
         clips = dict.fromkeys(("Idle_01", "Jump_Up", "RangeAtk_01_Front"))
-        self.assertEqual(compiler._pick_clip_for_action("atk05_jump", clips, bindings), "RangeAtk_01_Front")
-        unit[0x902+200:0x902+400] = mod.encode_wstr("launcher", 200)
-        self.assertNotIn(5, compiler._bind_attack_variants(
-            mod.ModFile(animations=[anim]), bytes(unit), {2: {}, 3: slot3},
-        ))
+        with self.assertRaisesRegex(ValueError, "No verified source"):
+            compiler._pick_clip_for_action("atk05_jump", clips)
+        with patch.object(compiler, "pick_stock_motion_for_action", return_value="own"):
+            self.assertEqual(compiler._action_source(
+                "atk05_jump", clips, {"wait": "Idle_01"}, slots, 1, 2, True,
+            ), ("own", None))
 
     def test_source_particle_channel_order(self):
         fields = {"lighting": {"modcolor_wire_u32": 0xFF8ACDFF}}

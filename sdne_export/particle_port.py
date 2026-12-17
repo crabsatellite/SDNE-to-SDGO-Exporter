@@ -1,6 +1,7 @@
 """Port SD2 beam, ballistic, melee, projectile, and muzzle assets into lossless native formats."""
 from __future__ import annotations
 
+from dataclasses import asdict
 import io
 from hashlib import sha256
 from pathlib import Path
@@ -18,6 +19,7 @@ from owner.units import codec, model_audio_events
 from owner.units.assets import Baseline, _image_to_png
 from owner.units.effect_resources import inspect_texture, texture_carriers
 
+from .audio_parity import measure_zsd_level, normalize_zsd_level
 from .candidate import AXIS, _material_paths, _xml_materials, rest_to_native
 from .effects import inspect_particle
 from .god_typhoon_effects import fit_mesh
@@ -124,6 +126,24 @@ SD2_SOUNDS: dict[str, tuple[str, str]] = {
     "sdrs/sd2s_h_pun.zsd": (r"Sound\ms\hit\514_hit_punch_01.mp3", "sdrs/0020.zsd"),
     "sdrs/sd2s_h_tck.zsd": (r"Sound\ms\hit\515_hit_tackle_01.mp3", "sdrs/0020.zsd"),
     "sdrs/sd2s_h_rig.zsd": (r"Sound\ms\hit_rigide.mp3", "sdrs/0064.zsd"),
+    # These two previously lazy cues keep their existing source-hash paths.
+    "sdrs/sd2u_383707.zsd": (r"Sound\ms\weapon\001_beamsaber_01.mp3", "sdrs/0155.zsd"),
+    "sdrs/sd2u_981323.zsd": (r"Sound\ms\weapon\022_beamrifle_01.mp3", "sdrs/0156.zsd"),
+}
+
+# Stock counterparts verified in the native model actions or weapon impact fields.
+# WAV format donors in SD2_SOUNDS often describe unrelated sounds.
+_SOUND_LEVEL_REFERENCES = {
+    "sdrs/sd2s_beam.zsd": "sdrs/0003.zsd",
+    "sdrs/sd2s_saber.zsd": "sdrs/0030.zsd",
+    "sdrs/sd2s_bst1.zsd": "sdrs/0064.zsd",
+    "sdrs/sd2s_bst2.zsd": "sdrs/0064.zsd",
+    "sdrs/sd2s_land.zsd": "sdrs/0009.zsd",
+    "sdrs/sd2s_step1.zsd": "sdrs/0002.zsd",
+    "sdrs/sd2s_h_sb.zsd": "sdrs/0020.zsd",
+    "sdrs/sd2s_h_br.zsd": "sdrs/0126.zsd",
+    "sdrs/sd2u_383707.zsd": "sdrs/0030.zsd",
+    "sdrs/sd2u_981323.zsd": "sdrs/0003.zsd",
 }
 
 _SOUND_BY_STEM = {
@@ -146,21 +166,15 @@ def ensure_sd2_sound(
 ) -> str | None:
     """Resolve or transcode any SD2 .mp3 sound into a validated 44.1kHz mono PCM16 .zsd in overlay."""
     norm = sd2_logical_path.replace("/", "\\").lower()
-    stem = norm.rsplit("\\", 1)[-1]
-    known = _SOUND_BY_PATH.get(norm) or _SOUND_BY_STEM.get(stem)
-    if known and known in overlay:
-        return known
-    if index.resolve(sd2_logical_path) is None:
-        return None
-    target_vpath = known or f"sdrs/sd2u_{sha256(norm.encode('utf-8')).hexdigest()[:6]}.zsd"
+    target_vpath = _SOUND_BY_PATH.get(norm) or f"sdrs/sd2u_{sha256(norm.encode('utf-8')).hexdigest()[:6]}.zsd"
     if target_vpath in overlay:
         return target_vpath
+    if index.resolve(sd2_logical_path) is None:
+        return None
     exe = ffmpeg_exe or shutil.which("ffmpeg")
     if not exe:
         return None
-    ref_zsd = SD2_SOUNDS[known][1] if known in SD2_SOUNDS else "sdrs/0156.zsd"
-    raw = _mp3_to_zsd(index.read(sd2_logical_path), baseline.read(ref_zsd), exe)
-    model_audio_events.validate_zsd_3d_wav(raw)
+    raw, _ = _convert_sd2_sound(sd2_logical_path, target_vpath, index, baseline, exe)
     overlay[target_vpath] = raw
     return target_vpath
 
@@ -175,6 +189,7 @@ def _dds_to_lossless_png_txr(
     crop_box: tuple[int, int, int, int] | None = None,
     rotate_deg: int = 0,
     force_opaque_alpha: bool = False,
+    luminance_alpha: bool = False,
     desaturate: bool = False,
 ) -> bytes:
     """Decode an SD2 DDS sprite at native resolution and encode as lossless RGBA8 PNG TXR."""
@@ -203,7 +218,13 @@ def _dds_to_lossless_png_txr(
         eff_rgb = np.repeat(eff_rgb.max(axis=-1, keepdims=True), 3, axis=-1)
     tint_vec = np.asarray(tint, dtype=np.float32).reshape((1, 1, 3))
     out_rgb = np.clip(eff_rgb * tint_vec * 255.0, 0.0, 255.0).astype(np.uint8)
-    if force_opaque_alpha:
+    if luminance_alpha:
+        # The native sword trail alpha-blends its ribbon over the scene.
+        # Transparent black borders must not dim the entire sweep.
+        coverage = eff_rgb.max(axis=-1, keepdims=True)
+        out_a = np.rint(coverage * 255.0).astype(np.uint8)
+        out_rgb = np.broadcast_to(np.rint(np.clip(tint_vec, 0, 1) * 255).astype(np.uint8), rgb.shape)
+    elif force_opaque_alpha:
         out_a = np.full(alpha.shape, 255, dtype=np.uint8)
     else:
         out_a = np.clip(alpha * 255.0, 0.0, 255.0).astype(np.uint8)
@@ -217,6 +238,7 @@ def _build_beam_bolt_sheet_txr(
     beam_dds_raw: bytes,
     tint: tuple[float, float, float],
     stock_1467_raw: bytes,
+    core_tint: tuple[float, float, float] | None = None,
 ) -> bytes:
     """Build an 8x8 vertical beam-bolt sprite sheet matching fxrs/0044.zfx UV stepping."""
     ref_png = _image_to_png(stock_1467_raw, require_png=False)
@@ -251,25 +273,21 @@ def _build_beam_bolt_sheet_txr(
     intensity[-6:, :] *= taper_bot
 
     tint_vec = np.asarray(tint, dtype=np.float32).reshape((1, 1, 3))
-    white_core = np.clip((intensity - 0.62) / 0.38, 0.0, 1.0)[..., None] * 0.45
-    cell_rgb = np.clip(intensity[..., None] * tint_vec + white_core, 0.0, 1.0)
-
+    # Preserve the native per-frame luminous profile. Thinning and
+    # dimming every cell independently attenuates a short bolt twice.
     sheet = np.zeros((512, 512, 4), dtype=np.uint8)
     sheet[..., 3] = 255
     for r in range(8):
         for c in range(8):
-            rel = float(np.clip(cell_means[r, c] / base_mean, 0.14, 1.0))
-            width_scale = 0.45 + 0.55 * rel
-            scaled_cell = np.clip(cell_rgb * rel * 255.0, 0.0, 255.0)
-            if width_scale < 0.96:
-                cw = max(16, int(round(64 * width_scale)))
-                pil_c = Image.fromarray(scaled_cell.astype(np.uint8), mode="RGB").resize((cw, 64), Image.Resampling.BILINEAR)
-                canvas = np.zeros((64, 64, 3), dtype=np.uint8)
-                x0 = (64 - cw) // 2
-                canvas[:, x0 : x0 + cw] = np.asarray(pil_c, dtype=np.uint8)
-                sheet[r * 64 : (r + 1) * 64, c * 64 : (c + 1) * 64, :3] = canvas
-            else:
-                sheet[r * 64 : (r + 1) * 64, c * 64 : (c + 1) * 64, :3] = scaled_cell.astype(np.uint8)
+            rows = slice(r * 64, (r + 1) * 64)
+            cols = slice(c * 64, (c + 1) * 64)
+            envelope = ref_arr[rows, cols].max(axis=-1)
+            relative = float(np.clip(cell_means[r, c] / base_mean, 0.0, 1.0))
+            emission = np.maximum(envelope, intensity * relative)
+            core = np.clip((emission - .55) / .45, 0, 1)[..., None]
+            peak = np.asarray(core_tint or (1., 1., 1.), dtype=np.float32)
+            rgb = emission[..., None] * (tint_vec * (1.0 - core) + peak * core)
+            sheet[rows, cols, :3] = np.rint(np.clip(rgb * 255, 0, 255)).astype(np.uint8)
     data = txr_format.build_png_txr(512, 512, sheet.tobytes())
     inspect_texture(data)
     return data
@@ -499,6 +517,25 @@ def _mp3_to_zsd(mp3: bytes, reference_wav: bytes, ffmpeg: str) -> bytes:
     return raw
 
 
+def _convert_sd2_sound(
+    source: str, target: str, index: AssetIndex, baseline: Baseline, ffmpeg: str,
+) -> tuple[bytes, dict]:
+    format_template = SD2_SOUNDS.get(target, (source, "sdrs/0156.zsd"))[1]
+    level_reference = _SOUND_LEVEL_REFERENCES.get(target)
+    try:
+        raw = _mp3_to_zsd(index.read(source), baseline.read(format_template), ffmpeg)
+        if level_reference:
+            raw, adjustment = normalize_zsd_level(raw, baseline.read(level_reference))
+            details = asdict(adjustment)
+            details["active_rms_residual_db"] = adjustment.output.active_rms_dbfs - adjustment.reference.active_rms_dbfs
+        else:
+            details = {"output": asdict(measure_zsd_level(raw)), "applied_gain_db": 0.0}
+        model_audio_events.validate_zsd_3d_wav(raw)
+    except (FileNotFoundError, ValueError) as exc:
+        raise ValueError(f"Cannot port sound {source}: {exc}") from exc
+    return raw, {"source_asset": source, "level_reference": level_reference, **details}
+
+
 def _compile_unskinned_vmesh_mod(
     index: AssetIndex,
     vmesh_path: str,
@@ -623,7 +660,10 @@ def _clone_donor_zfx(
         if target_vpath not in overlay:
             dds_raw, crop_box = dds_by_emitter.get(ei) or next(iter(dds_by_emitter.values()))
             applied = layer_tints[min(ei, len(layer_tints) - 1)] if layer_tints else tint
-            overlay[target_vpath] = _dds_to_lossless_png_txr(dds_raw, applied, crop_box=crop_box)
+            overlay[target_vpath] = _dds_to_lossless_png_txr(
+                dds_raw, applied, crop_box=crop_box,
+                desaturate=bool(layer_tints and donor_path in ("fxrs/0199.zfx", "fxrs/0027.zfx")),
+            )
         txr_map[ei] = target_leaf
     model_leaf: str | dict[int, str] | None = None
     if isinstance(model_bytes, dict):
@@ -636,12 +676,34 @@ def _clone_donor_zfx(
         overlay[model_vpath] = mraw
         model_leaf = model_vpath.split("/", 1)[1]
     rewritten = rewrite_zfx_carriers(donor_raw, txr_map, model_leaf=model_leaf)
+    if layer_tints and donor_path in ("fxrs/0044.zfx", "fxrs/0199.zfx", "fxrs/0027.zfx"):
+        rewritten = _neutral_beam_multiplier(rewritten, donor_path)
     if layer_tints and donor_path == "fxrs/0067.zfx":
         # The flash texture already carries the layer colour. The stock
         # emitter multiplies it again by RGB min/max pairs. Keep the native
         # brightness per layer and remove only that second hue.
         rewritten = _neutral_flash_multiplier(rewritten)
     return rewritten
+
+
+def _neutral_beam_multiplier(raw: bytes, donor_path: str) -> bytes:
+    """Avoid multiplying an already tinted beam, impact or flash by a second hue."""
+    info = texture_carriers(raw)
+    expected = {"fxrs/0044.zfx": 1, "fxrs/0199.zfx": 6, "fxrs/0027.zfx": 4}
+    layers = info["textures"]
+    if (info["version"] != 5 or len(layers) != expected[donor_path]
+            or any(layer["emitter_type"] != 1 for layer in layers)):
+        raise ValueError(f"Unexpected beam layer layout in {donor_path}")
+    result = bytearray(raw)
+    for layer in layers:
+        at = layer["offset"] - 4 + 278
+        channels = struct.unpack_from("<6f", raw, at)
+        if not all(0 <= value <= 1 for value in channels):
+            raise ValueError(f"Invalid beam colour range in {donor_path}")
+        # Retain the native lower and upper intensity bounds independently.
+        limits = (max(channels[::2]), max(channels[1::2]))
+        struct.pack_into("<6f", result, at, *(limits * 3))
+    return bytes(result)
 
 
 def _neutral_flash_multiplier(raw: bytes) -> bytes:
@@ -702,16 +764,25 @@ def build_particle_and_audio_bank(
         _extract_vpfx_dds_pool(index, unit_vpfx_paths)
     overlay: dict[str, bytes] = {}
     beam_mesh_donor = baseline.read("mdrs/0322.mod")
+    beam_palettes = {
+        "green": _particle_tints(index, r"Particles\ms\FreedomGundam\Freedom_Gundam_BeamBullet01.vpfx"),
+        "pink": _particle_tints(index, r"Particles\ms\BeamBullet_Pink.vpfx"),
+    }
+    impact_palettes = {
+        "green": _particle_tints(index, r"Particles\Hit_FX\BeamHit_Green.vpfx"),
+        "pink": _particle_tints(index, r"Particles\Hit_FX\BeamHit_Pink.vpfx"),
+    }
 
     for color in ("pink", "green", "blue", "yellow", "red"):
         tint = COLORS[color]
+        palette = beam_palettes.get(color) or (tint,)
         # 1. Beam Rifle bolt (fxrs/0044.zfx -> 8x8 vertical sprite sheet built from SD2 beam01.dds)
         overlay[f"txrs/sd2fx_b_{color}_0.txr"] = _build_beam_bolt_sheet_txr(
-            dds["beam_bolt"], tint, baseline.read("txrs/1467.txr"),
+            dds["beam_bolt"], palette[0], baseline.read("txrs/1467.txr"), core_tint=palette[-1],
         )
         overlay[f"fxrs/sd2fx_br_{color}.zfx"] = _clone_donor_zfx(
             baseline, "fxrs/0044.zfx", overlay, color, "sd2fx_b",
-            {0: (dds["beam_bolt"], None)},
+            {0: (dds["beam_bolt"], None)}, layer_tints=palette,
         )
         # 2. Beam Hit (fxrs/0027.zfx -> SD2 glow/streak/flare/hit)
         overlay[f"fxrs/sd2fx_bh_{color}.zfx"] = _clone_donor_zfx(
@@ -721,7 +792,7 @@ def build_particle_and_audio_bank(
                 1: (dds["beam_streak"], None),
                 2: (dds["flare"], None),
                 3: (dds["beam_hit"], None),
-            },
+            }, layer_tints=impact_palettes.get(color) or palette,
         )
         # 3. Mega / High-output Beam (fxrs/0049.zfx + beam mesh)
         mb_tex = f"txrs/sd2fx_mb_{color}.txr"
@@ -753,7 +824,7 @@ def build_particle_and_audio_bank(
                 3: (dds["beam_glow"], None),
                 4: (dds["flare"], None),
                 5: (dds["beam_rifle"], None),
-            },
+            }, layer_tints=palette,
         )
 
     # Heavy blast / explosions
@@ -806,7 +877,7 @@ def build_particle_and_audio_bank(
     axe_tint, = _particle_tints(index, r"Particles\ms\Zaku\Zaku_Slash01.vpfx")
     for color, tint in {**COLORS, "hawk": axe_tint}.items():
         overlay[f"txrs/sd2swd_{color}.txr"] = _dds_to_lossless_png_txr(
-            dds["sword_ribbon"], tint, rotate_deg=180, force_opaque_alpha=True, desaturate=True,
+            dds["sword_ribbon"], tint, rotate_deg=180, luminance_alpha=True, desaturate=True,
         )
 
     # Compiled SD2 slash mesh carrier (single-node unskinned template for mesh emitter fitting)
@@ -819,14 +890,13 @@ def build_particle_and_audio_bank(
     # 3D Projectiles (weapon offset 348)
     _build_projectile_bank(index, overlay, dds)
 
-    # Convert all core SD2 Sounds (.mp3 -> mono 44.1kHz PCM16 .zsd) and validate Miles 3D WAV constraints
-    for target_vpath, (sd2_sound_path, ref_zsd_path) in SD2_SOUNDS.items():
+    # Convert the source sound bank and record each level decision for the compiler receipt.
+    audio_levels = {}
+    for target_vpath, (sd2_sound_path, _) in SD2_SOUNDS.items():
         if index.resolve(sd2_sound_path) is None:
+            audio_levels[target_vpath] = {"source_asset": sd2_sound_path, "status": "source_unavailable"}
             continue
-        mp3_raw = index.read(sd2_sound_path)
-        ref_wav = baseline.read(ref_zsd_path)
-        zsd_raw = _mp3_to_zsd(mp3_raw, ref_wav, ffmpeg_exe)
-        model_audio_events.validate_zsd_3d_wav(zsd_raw)
+        zsd_raw, audio_levels[target_vpath] = _convert_sd2_sound(sd2_sound_path, target_vpath, index, baseline, ffmpeg_exe)
         overlay[target_vpath] = zsd_raw
 
     verify_zfx_closure(overlay)
@@ -835,6 +905,9 @@ def build_particle_and_audio_bank(
         "txr_count": sum(1 for p in overlay if p.endswith(".txr")),
         "mod_count": sum(1 for p in overlay if p.endswith(".mod")),
         "zsd_count": sum(1 for p in overlay if p.endswith(".zsd")),
+        "audio_levels": audio_levels,
+        "beam_palettes": beam_palettes,
+        "impact_palettes": impact_palettes,
         "total_bytes": sum(len(v) for v in overlay.values()),
     }
     return overlay, report
@@ -866,6 +939,7 @@ def remap_stock_event_zfx(
     baseline: Baseline,
     index: AssetIndex,
     overlay: dict[str, bytes],
+    *, melee: bool = False,
 ) -> str:
     """Replace any 1st-gen stock .mod animation event ZFX with a cloned lossless SD2 variant."""
     low = stock_zfx_vpath.replace("\\", "/").lower()
@@ -884,7 +958,7 @@ def remap_stock_event_zfx(
     is_booster = (
         stem in {"0024", "0089", "0340"}
         or bool(mod_stems & {"1093", "0398", "1201"})
-        or ("boost" in act_low or "jump" in act_low)
+        or act_low.startswith(("boost", "jump"))
     ) and not is_ring and not is_dust
     is_saber_core = stem in {
         "0020", "0130", "0145", "0146", "0147", "0185", "0228", "0247",
@@ -893,9 +967,13 @@ def remap_stock_event_zfx(
     is_muzzle = stem in {"0065", "0067", "0103", "0199"}
     if is_muzzle:
         is_dust = is_booster = False
-    is_melee_slash = stem in {"0033", "0401"} or "atk01" in act_low or "atk04" in act_low
+    is_melee_slash = stem in {"0033", "0401"} or melee
 
-    suffix = "n" if is_dust else c_code
+    # A donor reused by a jump and a weapon must not serve whichever
+    # texture was cached first. Scope the effect and every child resource.
+    role = ("d" if is_dust else "b" if is_booster else "r" if is_ring else
+            "s" if is_saber_core else "f" if is_muzzle else "m" if is_melee_slash else "a")
+    suffix = role + c_code
     target_vpath = f"fxrs/sd2ev_{stem}_{suffix}.zfx"
     if target_vpath in overlay:
         return target_vpath
@@ -910,7 +988,10 @@ def remap_stock_event_zfx(
         cand = f"{prefix}{stem[:6]}{tag}{ei}{ext}"
         if len(cand) <= max_len:
             return cand
-        return f"{prefix}{stem[:4]}{tag}{ei}{ext}"[:max_len]
+        short = f"{stem[:4]}{tag}{ei:x}{ext}"
+        if len(short) > max_len:
+            raise ValueError("Insufficient texture-name capacity for distinct effect roles")
+        return short
 
     def _donor_uses_opaque_alpha(stock_tex_vpath: str | None) -> bool:
         if not stock_tex_vpath:
@@ -975,7 +1056,7 @@ def remap_stock_event_zfx(
         if row["texture"] is None:
             continue
         ei = row["emitter"]
-        t_leaf = _fit_leaf("sd2e", suffix, ei, min(27, max(12, row["length"] - 1)), ".txr")
+        t_leaf = _fit_leaf("s2e", suffix, ei, min(27, max(12, row["length"] - 1)), ".txr")
         t_vpath = f"txrs/{t_leaf}"
         if t_vpath not in overlay:
             overlay[t_vpath] = _emitter_txr_bytes(ei, row["texture"])
@@ -1184,7 +1265,7 @@ def _pick_unit_fire_sound(
             ported = ensure_sd2_sound(s, index, baseline, overlay)
             if ported:
                 return ported
-        if leaf in _SOUND_BY_STEM:
+        elif leaf in _SOUND_BY_STEM:
             return _SOUND_BY_STEM[leaf]
     return fallback
 

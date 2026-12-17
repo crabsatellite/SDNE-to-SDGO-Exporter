@@ -251,7 +251,7 @@ def main() -> None:
         verify_source_scope(tmp_root)
         verify_protocol_gate(tmp_root)
     verify_synthetic_conversion(framework)
-    suite = unittest.defaultTestLoader.discover(str(REPO / "tests"), pattern="test_presentation.py")
+    suite = unittest.defaultTestLoader.discover(str(REPO / "tests"), pattern="test_*.py")
     if not unittest.TextTestRunner().run(suite).wasSuccessful():
         raise SystemExit(1)
     print("SMOKE_OK")

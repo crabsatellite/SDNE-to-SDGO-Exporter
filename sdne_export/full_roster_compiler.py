@@ -21,6 +21,8 @@ from owner.units.effect_resources import texture_carriers
 from owner.units.repository import ITEM_COLUMNS, UNIT_COLUMNS, WEAPON_COLUMNS
 
 from .animation_events import extract_unit_clip_sounds
+from .combat_contract import bind_banks, verify_clocks, verify_weapon
+from . import beam_binding
 from .attachments import DUMMY_CUBE_SHA256
 from .candidate import AXIS, _collect_tracks, _material_paths, _xml_materials, resolve_missing_materials, rest_to_native
 from .decal_materials import DECAL_SLOTS
@@ -40,14 +42,15 @@ from .particle_port import (
 )
 from .portrait_gen import build_unit_portraits
 from .retarget_1stgen import (
+    _stock_mod_is_upright_biped,
     pick_stock_motion_for_action,
     retarget_stock_ani_to_sd2,
     sd2_supports_bipedal_retarget,
-    splice_moving_fire_legs,
 )
+from .vehicle_motion import VehicleRig
 from .roster import AssetIndex
 from .source_archive import DEFAULT_PROFILE, DEFAULT_ROSTER, VerifiedAssetIndex
-from .weapons import attach_authored_weapon, bind_native_muzzle, compile_weapon_model
+from .weapons import attach_authored_weapon, compile_weapon_model
 
 
 ARMOR_SPECULAR = (0.16, 0.16, 0.17, 1.0)
@@ -445,7 +448,7 @@ def _can_retarget(binds, family_key: str, is_tread: bool) -> bool:
     return (
         sd2_supports_bipedal_retarget(binds)
         and not is_tread
-        and not any(tok in family_key.lower() for tok in ("ball_k", "guntank", "apsaras", "destroy"))
+        and not any(tok in family_key.lower() for tok in ("ball_k", "guntank", "apsaras"))
     )
 
 
@@ -552,16 +555,16 @@ def _clamp_pedestal_tracks(
 def _pick_clip_for_action(
     action_name: str,
     clips: dict,
-    weapon_bindings: dict[int, dict] | None = None,
-    forward_ranged_clip: str | None = None,
     state_clips: dict[str, str] | None = None,
 ) -> str:
-    """Map a 1st-gen stock animation slot onto the best direction- & weapon-aware SD2 clip."""
+    """Choose non-attack presentation clips. Attack banks require a verified action source."""
     by_low = {k.lower(): k for k in clips}
     low = action_name.lower()
     role = _state_role_for_action(low)
     if role != "combat":
         return (state_clips or _pick_state_clips_for_unit(clips))[role]
+    if low.startswith("atk"):
+        raise ValueError(f"No verified source for attack {action_name}")
     if low in by_low:
         return by_low[low]
 
@@ -613,105 +616,6 @@ def _pick_clip_for_action(
             return first_present("Jump_Down", "Landing_00", "Booster_Ing") or idle
         return first_present("Jump_Up", "Jump_Loop", "Booster_Ing", "Jump_Down") or idle
 
-    if low.startswith("atk"):
-        if low == "atk0" or low.startswith("atk0_"):
-            # A suffix like stay02_1 identifies a stage, not skill number 1.
-            match = re.search(r"(?:stay|dash)(\d+)(?:[-_](\d+))?", low)
-            stage = int(match[1]) if match else 1
-            part = int(match[2] or 1) if match else 1
-            exact = first_present(
-                f"Skill_{stage:02d}_{part:02d}", f"Skill_{stage:02d}",
-                f"Special_{stage:02d}", f"Atk_{stage:02d}",
-            )
-            if exact:
-                return exact
-            return first_present(
-                "Atk_extra_01", "Skill_01", "Skill_01_01", "Atk_01", "Summons_Atk_01",
-                f"RangeAtk_{max(stage, 1):02d}", "RangeAtk_01",
-            ) or idle
-
-        b = _attack_binding(low, weapon_bindings or {})
-        is_ranged = (b.get("range_type", 1) >= 2) if b is not None else low.startswith(("atk02", "atk03"))
-        slot = (b or {}).get("source_slot", int(low[4]) if re.match(r"atk0[1-9]", low) else None)
-        if is_ranged:
-            if slot in (3, 4):
-                direction = next((d for d in ("left", "right", "back") if d in low), "front")
-                mode = "run_" if "_run_" in low else ("booster_" if "_dash_" in low else "")
-                own = first_present(f"RangeAtk_{slot - 2:02d}_{mode}{direction}")
-                if own:
-                    return own
-            if "_run_" in low:
-                if "left" in low:
-                    c = first_present("RangeAtk_00_Run_Left", "RangeAtk_01_Run_Left", "RangeAtk_00_Left", "RangeAtk_01_Left")
-                elif "right" in low:
-                    c = first_present("RangeAtk_00_Run_Right", "RangeAtk_01_Run_Right", "RangeAtk_00_Right", "RangeAtk_01_Right")
-                elif "back" in low:
-                    c = first_present("RangeAtk_00_Run_Back", "RangeAtk_01_Run_Back", "RangeAtk_00_Back", "RangeAtk_01_Back")
-                else:
-                    c = first_present("RangeAtk_00_Run_Front", "RangeAtk_01_Run_Front", "RangeAtk_00_Front", "RangeAtk_01_Front")
-                if c:
-                    return c
-            if "_dash_" in low:
-                if "left" in low:
-                    c = first_present("RangeAtk_00_Booster_Left", "RangeAtk_01_Booster_Left", "RangeAtk_00_Left")
-                elif "right" in low:
-                    c = first_present("RangeAtk_00_Booster_Right", "RangeAtk_01_Booster_Right", "RangeAtk_00_Right")
-                elif "back" in low:
-                    c = first_present("RangeAtk_00_Booster_Back", "RangeAtk_01_Booster_Back", "RangeAtk_00_Back")
-                else:
-                    c = first_present("RangeAtk_00_Booster_Front", "RangeAtk_01_Booster_Front", "RangeAtk_00_Front")
-                if c:
-                    return c
-            if slot == 2:
-                return first_present(
-                    "RangeAtk_00_Front", "RangeAtk_01_Front", "RangeAtk_01", "RangeAtk_02",
-                    "Summons_Atk_01", "Atk_charge_01",
-                ) or (
-                    forward_ranged_clip if (forward_ranged_clip and forward_ranged_clip in clips) else None
-                ) or first_present(
-                    "Skill_01", "Skill_02_02", "Skill_02", "Skill_03", "Booster_Ing",
-                ) or first_present("RangeAtk", allow_substring=True) or first_present("Atk_01", "Atk_02") or idle
-            return first_present(
-                "RangeAtk_01_Front", "RangeAtk_02", "Summons_Atk_01", "RangeAtk_00_Front",
-            ) or (
-                forward_ranged_clip if (forward_ranged_clip and forward_ranged_clip in clips) else None
-            ) or first_present(
-                "Skill_01", "Skill_02_02", "Skill_02", "Skill_03", "Atk_charge_01", "Booster_Ing",
-            ) or first_present("RangeAtk", allow_substring=True) or first_present("Atk_01", "Atk_03") or idle
-
-        # Melee slots (handle atk01_dash01..03 and both stay1..5 / stay01..05)
-        combo = re.search(r"(?:dash|stay|combo)(\d+)(?:[_-](\d+))?", low)
-        if combo and slot == 1:
-            step, part = int(combo[1]), int(combo[2] or 1)
-            staged = first_present(f"Atk_{step:02d}_{part:02d}", f"Atk_01_{step:02d}")
-            if staged and f"atk_{step:02d}" not in by_low:
-                return staged
-        if "dash" in low:
-            m_dash = re.search(r"dash(\d+)", low)
-            d_step = int(m_dash.group(1)) if m_dash else 1
-            if d_step >= 3:
-                return first_present("Atk_03", "Atk_extra_01", "Booster_Atk", "Atk_01") or idle
-            if d_step == 2:
-                return first_present("Atk_02", "Booster_Atk", "Atk_03", "Atk_01") or idle
-            return first_present("Booster_Atk", "Atk_01", "Atk_02", "Atk_03") or idle
-        if low.startswith("atk04"):
-            return first_present("Atk_04", "Atk_03", "Atk_02", "Atk_01", "Skill_01") or idle
-        if low.startswith("atk03"):
-            return first_present("Atk_03", "Atk_02", "Atk_04", "Atk_01", "Skill_01") or idle
-        if low.startswith("atk02"):
-            return first_present("Atk_02", "Atk_01", "Atk_03") or idle
-        m_step = re.search(r"(?:stay|atk0\d_|combo)?0*([1-5])$", low)
-        step = int(m_step.group(1)) if m_step else 1
-        if step >= 5:
-            return first_present("Atk_05", "Atk_extra_01", "Skill_01", "Atk_04", "Atk_03", "Atk_01") or idle
-        if step == 4:
-            return first_present("Atk_04", "Atk_05", "Atk_extra_01", "Skill_01", "Atk_03", "Atk_01") or idle
-        if step == 3:
-            return first_present("Atk_03", "Atk_04", "Atk_extra_01", "Atk_02", "Atk_01") or idle
-        if step == 2:
-            return first_present("Atk_02", "Atk_03", "Atk_01") or idle
-        return first_present("Atk_01", "Atk_02", "Atk_03", "Skill_01") or idle
-
     if any(k in low for k in ("down", "groggy", "damage", "hit", "dead", "hurt", "knockdown", "getup")):
         return first_present("Down_Normal", "Groggy_01", "Damage_01", "Down_Short", allow_substring=True) or idle
     return idle
@@ -720,10 +624,22 @@ def _pick_clip_for_action(
 def _action_source(
     action: str, clips: dict, states: dict[str, str], weapons: dict[int, dict],
     stock_mod: mod_format.ModFile, baseline: Baseline | None,
-    can_retarget: bool, forward_ranged_clip: str | None = None,
+    can_retarget: bool,
 ):
     """Resolve an action once so its event clock follows the same source."""
     low = action.lower()
+    # Preserve the whole native bank (including non-consecutive combo
+    # names, tracking, charge and recovery), never pick individual attacks
+    # from unrelated skills by suffix on a compatible skeleton.
+    binding = _attack_binding(low, weapons)
+    if binding and binding.get("body_fire_clip") in clips:
+        return None, binding["body_fire_clip"]
+    if can_retarget and baseline is not None and low.startswith(("wait", "atk")):
+        native = pick_stock_motion_for_action(action, stock_mod, baseline, own_only=True)
+        if native is not None:
+            return native, None
+        if low.startswith("atk"):
+            raise ValueError(f"Partial reference action bank: {action}")
     direct = _presentation_motion(action, states, stock_mod, baseline, can_retarget)
     if can_retarget and not low.startswith("atk") and (
         low.startswith(("run_", "boost", "jump", "guard", "swap"))
@@ -732,19 +648,7 @@ def _action_source(
         direct = pick_stock_motion_for_action(action, stock_mod, baseline)
     if direct is not None:
         return direct, None
-    clip = _pick_clip_for_action(action, clips, weapons, forward_ranged_clip, state_clips=states)
-    if low.startswith("atk") and clip == states["wait"]:
-        if can_retarget and baseline is not None:
-            own = pick_stock_motion_for_action(action, stock_mod, baseline, own_only=True)
-            if own is not None:
-                return own, None
-        # Non-biped rigs may only provide numbered, multi-part skill clips.
-        available = sorted(k for k in clips if re.fullmatch(r"(?:skill|atk|rangeatk)_\d+(?:_\d+)?", k, re.I))
-        if available:
-            step = re.search(r"(?:dash|stay|combo)(\d+)", low)
-            index = int(step[1]) - 1 if step else 0
-            clip = available[index] if 0 <= index < len(available) else available[0]
-    return None, clip
+    return None, _pick_clip_for_action(action, clips, state_clips=states)
 
 
 def _pick_fallback_bone_clip(clip_tuple: tuple, target_skeleton) -> tuple | None:
@@ -765,39 +669,15 @@ def _detect_audio_traits(family_key: str, source_sounds: list[str] | None = None
     return is_tread, is_hover, is_gn
 
 
-def _bind_attack_variants(stock, unit_raw: bytes, bindings: dict[int, dict]) -> dict[int, dict]:
-    """Identify alternate attack banks only from unique native attachment names."""
-    owners = defaultdict(set)
-    for slot in bindings:
-        offset = 0x902 + (slot - 1) * 200
-        names = mod_format.decode_wstr(unit_raw[offset:offset + 200])[0]
-        for name in names.split(";"):
-            if name.strip():
-                owners[name.strip().casefold()].add(slot)
-    candidates = defaultdict(set)
-    for anim in stock.animations:
-        match = re.match(r"atk0([1-9])(?:_|$)", anim.name, re.I)
-        if not match or int(match[1]) in bindings or not anim.events:
-            continue
-        for fr, records in anim.events.frames:
-            if fr < 0:
-                continue
-            for rec in records:
-                if len(rec) == 172 and struct.unpack_from("<i", rec, 4)[0] == 6:
-                    socket = mod_format.decode_wstr(rec[44:])[0].strip().casefold()
-                    candidates[int(match[1])].update(owners.get(socket, ()))
-    resolved = dict(bindings)
-    for bank, slots in candidates.items():
-        if len(slots) == 1:
-            slot = next(iter(slots))
-            resolved[bank] = dict(bindings[slot], source_slot=slot)
-    return resolved
-
-
 def _attack_binding(action: str, bindings: dict[int, dict]) -> dict | None:
     # atk0_* is a special sequence. Never alias it to slot 1 or borrow slot 2.
     match = re.match(r"atk0([1-9])(?:_|$)", action, re.I)
-    return bindings.get(int(match[1])) if match else None
+    if not match:
+        return None
+    bank = int(match[1])
+    if bindings and all("native_actions" in b for b in bindings.values()):
+        return bindings.get(bind_banks(bindings).get(bank))
+    return bindings.get(bank)
 
 
 def _replace_audio(events: mod_format.FrameEvents | None, cues: dict[str, set[int]]) -> mod_format.FrameEvents:
@@ -809,7 +689,9 @@ def _replace_audio(events: mod_format.FrameEvents | None, cues: dict[str, set[in
         for rec in records:
             if len(rec) == mod_format.ANIM_EVENT_SIZE:
                 slot, cmd = struct.unpack_from("<ii", rec)
-                if cmd in (11, 12) or (cmd == 14 and slot in sound_slots):
+                # 12 routes an application event (fire, contact, chain window,
+                # footsteps). Replacing a sound must never consume it.
+                if cmd == 11 or (cmd == 14 and slot in sound_slots):
                     continue
             frames[frame].append(rec)
     free = iter(sound_slots)
@@ -864,7 +746,9 @@ def _ensure_sd2_action_audio(
                     inherited.append((frame, path))
 
     binding = _attack_binding(low, weapon_bindings)
-    if binding and binding.get("preserve_native_audio"):
+    if binding and (binding.get("preserve_native_audio") or (inherited and low.startswith("atk"))):
+        # Keep the native burst, wind-up and discharge times. Sound resources
+        # have already been selected for this exact bank by _retarget_events.
         return events
     fire = (binding or {}).get("fire_sfx")
     cues: dict[str, set[int]] = defaultdict(set)
@@ -948,7 +832,6 @@ def _retarget_events(
     is_hover: bool = False,
     is_tread: bool = False,
     is_gn: bool = False,
-    allow_single_muzzle_only: bool = False,
 ) -> mod_format.FrameEvents | None:
     """Preserve native control commands and map only resolved presentation resources."""
     if stock_events is None:
@@ -972,7 +855,10 @@ def _retarget_events(
             if use_muzzle:
                 target_zfx = binding["muzzle_fx"]
             elif baseline is not None and index is not None and overlay is not None and orig_path:
-                target_zfx = remap_stock_event_zfx(orig_path, color, action_name, baseline, index, overlay)
+                target_zfx = remap_stock_event_zfx(
+                    orig_path, color, action_name, baseline, index, overlay,
+                    melee=bool(binding and binding.get("range_type") == 1),
+                )
             else:
                 target_zfx = (binding or {}).get("muzzle_fx") or orig_path
             enc = target_zfx.replace("/", "\\").encode("utf-16-le")
@@ -1003,10 +889,13 @@ def _retarget_events(
         and stock_num_frames and stock_num_frames > 0 and target_frames > 0 and target_frames != stock_num_frames
     )
     played: set[tuple[int, bytes]] = set()
-    muzzle_seen_frames: set[int] = set()
     for fr, evs in stock_events.frames:
         if fr < 0:
             dst_fr = -1
+        elif stock_num_frames == target_frames:
+            # Game events can legitimately occur on the last frame or on
+            # the terminal key itself. Neither is a sound-specific bound.
+            dst_fr = fr
         elif scale_frames:
             dst_fr = model_audio_events.clamp_trigger_frame(round(fr * target_frames / stock_num_frames), target_frames)
         else:
@@ -1016,6 +905,9 @@ def _retarget_events(
                 by_frame.setdefault(dst_fr, []).append(ev)
                 continue
             w0, w1 = struct.unpack_from("<ii", ev, 0)
+            if w1 in (12, 15, 17):
+                by_frame.setdefault(fr, []).append(ev)
+                continue
             if strip_particles and w1 in (6, 8, 9, 10):
                 continue
             if w1 in (8, 9, 10, 14) and w0 >= 0:
@@ -1033,19 +925,6 @@ def _retarget_events(
                 old_ridx = int(round(w2f)) if math.isfinite(w2f) else 0
                 if old_ridx not in old_to_new_idx:
                     continue
-                if w1 == 6 and allow_single_muzzle_only and binding and binding.get("range_type", 1) >= 2:
-                    ev_nm = ev[44:172].decode("utf-16-le", "ignore").split("\0", 1)[0].strip().lower()
-                    is_non_muzzle = any(
-                        tok in ev_nm
-                        for tok in (
-                            "booster", "fboost", "null", "centeraxis", "bip", "t_node",
-                            "eye", "boomerang", "dash", "smoke", "dust", "sword", "saber",
-                        )
-                    )
-                    if not is_non_muzzle:
-                        if dst_fr in muzzle_seen_frames:
-                            continue
-                        muzzle_seen_frames.add(dst_fr)
                 buf = bytearray(ev)
                 if w1 == 11 and dst_fr >= 0:
                     key = (dst_fr, new_resources[old_to_new_idx[old_ridx]][1])
@@ -1386,56 +1265,6 @@ def _evaluate_pose_worlds(model_obj: mod_format.ModFile, ani_obj: ani_format.Ani
         loc = np.asarray(ani_format.evaluate_local(ab, frame)).reshape(4, 4) if ab is not None else np.asarray(node.local_tm).reshape(4, 4)
         worlds.append(loc if node.parent < 0 else loc @ worlds[node.parent])
     return worlds
-
-
-def _pick_best_forward_ranged_clip(clips: dict[str, tuple], skeleton, scale: float) -> str | None:
-    """When RangeAtk_00_Front is absent, pick the attack/skill clip that points the right arm/gun furthest forward (-Z)."""
-    by_name = {b.name.lower(): (i, b) for i, b in enumerate(skeleton.bones)}
-    ua_pair = by_name.get("bip001 r upperarm") or by_name.get("bip01 r upperarm") or by_name.get("bipr01")
-    hand_pair = by_name.get("dummy_weapon_01") or by_name.get("bip001 r hand") or by_name.get("bip01 r hand") or by_name.get("bipr03")
-    if hand_pair is None:
-        return None
-    ua_idx = ua_pair[0] if ua_pair is not None else None
-    hand_idx = hand_pair[0]
-    binds = rest_to_native(skeleton, scale)
-
-    best_score = 1e9
-    best_name: str | None = None
-    for cname, (clip, clip_skel) in clips.items():
-        clow = cname.lower()
-        if not any(tok in clow for tok in ("rangeatk", "summons_atk", "skill_", "atk_charge", "atk_0")):
-            continue
-        if any(bad in clow for bad in ("wait", "start", "dead", "down", "damage")):
-            continue
-        try:
-            tracks, _ = _collect_tracks(clip, clip_skel, skeleton, scale)
-        except Exception:
-            continue
-        last_t = max((r[-1][0] for tr in tracks.values() for r in (tr.translation, tr.rotation, tr.scale) if r), default=0.0)
-        nf = max(1, int(math.ceil(last_t * ani_format.FPS - 1e-6)))
-        ani_obj = ani_format.build_ani(binds, tracks, num_frames=nf)
-        ab_by_name = {b.name: b for b in ani_obj.bones}
-        min_z = 1.0
-        for fr in sorted({min(nf - 1, max(0, int(nf * r))) for r in (0.15, 0.25, 0.35, 0.5)}):
-            worlds: list[np.ndarray] = []
-            for bi, ub in enumerate(skeleton.bones):
-                ab = ab_by_name.get(ub.name)
-                loc = np.asarray(ani_format.evaluate_local(ab, fr)).reshape(4, 4) if ab is not None else np.asarray(ani_format.compose(binds[bi].scale, binds[bi].rotation, binds[bi].translation)).reshape(4, 4)
-                p = -1 if ub.parent is None else ub.parent
-                worlds.append(loc if p < 0 else loc @ worlds[p])
-            if ua_idx is not None:
-                v = worlds[hand_idx][3, :3] - worlds[ua_idx][3, :3]
-            else:
-                v = ((np.array([0.0, 0.0, -10.0, 1.0]) @ worlds[hand_idx])[:3] - worlds[hand_idx][3, :3])
-            v /= max(float(np.linalg.norm(v)), 1e-6)
-            if v[2] < min_z:
-                min_z = float(v[2])
-        bonus = -0.25 if any(k in clow for k in ("rangeatk", "summons", "skill")) else 0.0
-        score = min_z + bonus
-        if score < best_score:
-            best_score = score
-            best_name = cname
-    return best_name
 
 
 def _ancestor_names(model_obj: mod_format.ModFile, node_idx: int) -> list[str]:
@@ -1963,6 +1792,7 @@ def _attach_unit_equipment(
     target_body_h: float = 16.0,
     has_baked_shield: bool = False,
     family_key: str = "",
+    vehicle_joints: dict[str, str] | None = None,
 ) -> dict:
     """Attach shield, melee weapon(s), ranged weapon(s), and weapon dummies for single-weapon slot switching."""
     node_by_low = {n.name.lower(): (i, n.name) for i, n in enumerate(model_obj.nodes)}
@@ -2098,6 +1928,7 @@ def _attach_unit_equipment(
     group_short_tag = {"shield": "s", "melee": "m", "melee_dual": "d", "ranged": "r", "ranged2": "b"}
     equip_meshes: dict[str, list[str]] = {k: [] for k in group_short_tag}
     ranged_muzzle_nodes: list[str] = []
+    measured_tips: list[str] = []
     saber_dummy: str | None = None
     stock_gs_melee = _extract_stock_gs_melee_emitters(stock_mod)
     has_beam_saber = (
@@ -2278,6 +2109,14 @@ def _attach_unit_equipment(
                     if cand_match is not None and cand_match not in ranged_muzzle_nodes:
                         ranged_muzzle_nodes.append(cand_match)
                         break
+                else:
+                    measured = beam_binding.mounted_mesh_tip(
+                        model_obj, w_start_idx, sock_idx, wmod, _weapon_barrel_vector(wmod),
+                        f"{prefix}w{wi}__barrel",
+                    )
+                    if measured:
+                        ranged_muzzle_nodes.append(measured)
+                        measured_tips.append(measured)
             elif role_tag == "melee":
                 melee_rot_info = _correct_melee_root_rotation(model_obj, wmod, w_start_idx, sock_idx)
                 # Compute hilt tip offset in socket space when Dummy_Point_01 is missing so beam emits at top of hilt
@@ -2467,65 +2306,115 @@ def _attach_unit_equipment(
                                 dn.offset_tm = tuple(float(x) for x in np.linalg.inv(new_dw).ravel())
                                 upd_worlds[dn.index] = new_dw
 
-    # Alias single ranged muzzle onto stock weaponAttachment & animation cmd=6 muzzles
+    # Match each native action bank to a physical muzzle.
     ranged_primary_muzzle = ranged_muzzle_nodes[0] if ranged_muzzle_nodes else None
-    stock_att_names: list[str] = []
-    if stock_raw is not None:
-        for slot in range(4):
-            att = stock_raw[0x902 + slot * 200: 0x902 + (slot + 1) * 200].decode("utf-16-le", "ignore").split("\0", 1)[0].strip()
-            for tok in att.split(";"):
-                tok = tok.strip()
-                if tok:
-                    stock_att_names.append(tok)
-
-    def _is_ranged_muzzle_event_name(name: str) -> bool:
-        tl = name.strip().lower()
-        if not tl:
-            return False
-        if any(
-            bad in tl
-            for bad in (
-                "head", "booster", "boost", "sword", "saber", "sabre", "blade",
-                "sld", "shield", "steam", "wing", "fing", "bip", "bone",
-                "dummy", "centeraxis", "eye", "t_node", "hit", "knife", "boomerang",
+    socket_data = {}
+    if stock_mod is not None and stock_raw is not None:
+        slot_names = {}
+        for slot in range(1, 4):
+            offset = 0x902 + (slot - 1) * 200
+            names = mod_format.decode_wstr(stock_raw[offset:offset + 200])[0]
+            slot_names[slot] = [name.strip() for name in names.split(";") if name.strip()]
+        attack_slots = {
+            bank: slot for bank, slot in bind_banks(weapon_bindings).items()
+            if weapon_bindings[slot]["range_type"] >= 2
+        }
+        mounted = {}
+        ranged_slots = list(dict.fromkeys(attack_slots.values()))
+        # A rifle may be in a later slot than an integral launcher. Prefer
+        # unambiguous handheld aliases over launchers on a shield or torso.
+        def handheld_priority(slot):
+            return not any(re.search(r"rifle|riple|lifle|sniper|bazoo[ck]a", name, re.I)
+                           for name in slot_names[slot])
+        if len(ranged_muzzle_nodes) == 1 and len(ranged_slots) > 1:
+            first = ranged_slots[0]
+            if any(re.search(r"missile|sld", name, re.I) for name in slot_names[first]):
+                ranged_slots.sort(key=handheld_priority)
+        for slot, locator in zip(ranged_slots, ranged_muzzle_nodes):
+            mounted[slot] = locator
+        for slot in ranged_slots:
+            for other in list(mounted):
+                if slot != other and slot_names[slot] and slot_names[slot] == slot_names[other]:
+                    mounted[slot] = mounted[other]
+                    break
+        body = {}
+        if vehicle_joints and len(ranged_slots) == 1:
+            # Only use a dedicated body outlet when it belongs to the
+            # correct assembly. Tail missile markers are not rifle barrels.
+            markers = [n.name for n in model_obj.nodes if n.name.casefold() == "dummy_point_01"
+                       and n.parent >= 0 and model_obj.nodes[n.parent].name.casefold()
+                       in ("dummy body", "bone_apsarasii_com", "rifle", "rifle2")]
+            if len(markers) == 1:
+                body[ranged_slots[0]] = markers
+        if family_key == "sd2_freedom_gundam" and 3 in ranged_slots:
+            path = form["source_model_path"]
+            bones = parse_model_skeleton(index.read(path)).bones
+            targets = beam_binding.authored_body_launch_nodes(
+                index.read(path.rsplit(".", 1)[0] + ".event"), [b.name for b in bones],
+                ("railgunfire",), action_clips=("RangeAtk_00_Front",),
             )
-        ):
-            return False
-        return any(
-            good in tl
-            for good in (
-                "rifle", "riple", "lifle", "gun", "bazooca", "bazooka",
-                "cannon", "launcher", "launchert", "gatling", "sniper",
-                "mega", "missile", "dom beam", "muzzle",
-            )
+            body[3] = beam_binding.body_muzzle_nodes(model_obj, targets, scale)
+            if len(set(body[3])) != 2:
+                raise ValueError("Could not resolve the two independent rail emitters")
+            mounted.pop(3, None)
+        path = form["source_model_path"]
+        skeleton = parse_model_skeleton(index.read(path))
+        event_path = path.rsplit(".", 1)[0] + ".event"
+        inferred = beam_binding.infer_builtin_muzzles(
+            model_obj, stock_mod, slot_names, attack_slots, set(mounted) | set(body),
+            source_bone_names=[bone.name for bone in skeleton.bones] if skeleton else [],
+            effect_data=index.read(event_path) if index.resolve(event_path) else None, scale=scale,
         )
-
-    if ranged_primary_muzzle is not None:
-        existing_low = {n.name.casefold() for n in model_obj.nodes}
-        source_aliases = {}
-        if stock_raw and len(ranged_muzzle_nodes) > 1:
-            for slot, node in ((1, ranged_muzzle_nodes[0]), (2, ranged_muzzle_nodes[1])):
-                offset = 0x902 + 200 * slot
-                for alias in mod_format.decode_wstr(stock_raw[offset:offset+200])[0].split(";"):
-                    if alias.strip():
-                        source_aliases.setdefault(alias.strip().casefold(), node)
-        for anim in model_obj.animations:
-            alow = anim.name.lower()
-            if not alow.startswith("atk") or anim.events is None:
-                continue
-            for fr, evs in anim.events.frames:
-                if fr < 0:
+        body.update(inferred.slots)
+        resolved = beam_binding.bind_ranged_launch_sockets(
+            model_obj, stock_mod, slot_names, attack_slots, mounted, body,
+        )
+        native_names = beam_binding.native_ranged_muzzles(stock_mod, slot_names, attack_slots)
+        adapted = beam_binding.reference_launch_sockets(
+            model_obj, stock_mod, native_names, slot_names, resolved, vehicle_joints or {},
+        )
+        independent = []
+        for slot in ranged_slots:
+            if not native_names.get(slot) and "浮游炮" in weapon_bindings[slot]["weapon_name"]:
+                # The funnel actor owns its muzzle. The launcher has no
+                # stock muzzle or flash and may not borrow the rifle.
+                resolved.unresolved.pop(slot, None)
+                independent.append(slot)
+        socket_data = {
+            "independent_projectiles": independent,
+            "native_adaptations": adapted, "mesh_end_caps": measured_tips,
+            "slots": resolved.attachments, "aliases": resolved.aliases,
+            "unresolved": resolved.unresolved, "mounted": mounted, "body": body,
+            "built_in": inferred.sources, "rejected": inferred.unresolved, "aim": {},
+        }
+        if baseline is not None:
+            reference = {a.name: a for a in stock_mod.animations}
+            for action in model_obj.animations:
+                binding = _attack_binding(action.name, weapon_bindings)
+                if not binding or not action.anim_file:
                     continue
-                for ev in evs:
-                    if len(ev) == 172 and struct.unpack_from("<i", ev, 4)[0] == 6:
-                        nm = ev[44:172].decode("utf-16-le", "ignore").split("\0", 1)[0].strip()
-                        if _is_ranged_muzzle_event_name(nm) and nm.casefold() not in existing_low:
-                            bind_native_muzzle(model_obj, nm, source_aliases.get(nm.casefold(), ranged_primary_muzzle))
-                            existing_low.add(nm.casefold())
-        for tok in stock_att_names:
-            if tok.casefold() not in existing_low and _is_ranged_muzzle_event_name(tok):
-                bind_native_muzzle(model_obj, tok, source_aliases.get(tok.casefold(), ranged_primary_muzzle))
-                existing_low.add(tok.casefold())
+                slot = binding["source_slot"]
+                path = action.anim_file.replace("\\", "/").lower()
+                if slot not in mounted or path not in resources:
+                    continue
+                native = reference[action.name]
+                for alias, tip in resolved.aliases.items():
+                    if tip != mounted[slot]:
+                        continue
+                    frames = beam_binding.launch_frame_pairs(action, native, alias)
+                    if not frames:
+                        continue
+                    raw = baseline.read(native.anim_file.replace("\\", "/").lower())
+                    old_ani = ani_format.parse_ani(resources[path])
+                    corrected, errors = beam_binding.align_mounted_launch(
+                        model_obj, old_ani, tip, stock_mod, ani_format.parse_ani(raw), alias, frames,
+                    )
+                    if errors:
+                        resources[path] = ani_format.serialize_ani(corrected)
+                        socket_data["aim"][action.name] = {
+                            "slot": slot, "alias": alias, "marker": tip, "before_degrees": errors,
+                        }
+                        break
 
     # Provide a valid forward-oriented fallback muzzle dummy when a unit has no external r0 rifle mesh
     fallback_ranged_muzzle = ranged_primary_muzzle
@@ -2611,6 +2500,7 @@ def _attach_unit_equipment(
         "melee_att_dummy": melee_att_dummy,
         "fallback_ranged_muzzle": fallback_ranged_muzzle,
         "ranged_muzzle_nodes": ranged_muzzle_nodes,
+        "mounts": socket_data,
         "primary_melee_mesh_idx": primary_melee_mesh_idx,
     }
 
@@ -2669,6 +2559,7 @@ def _compile_rigged_form(
     clips, state_clips, clip_sound_map = _motion_sources(form, index, skeleton)
     used_states = dict(state_clips)
     attack_clips = {}
+    action_origins = {}
     is_tread, is_hover, is_gn = _detect_audio_traits(family_key, form.get("source_sounds"))
 
     xml_path = form["source_model_path"] + "_data\\materials.xml"
@@ -2681,13 +2572,6 @@ def _compile_rigged_form(
         toon_enhance=True, material_xml=xml_path if index.resolve(xml_path) else None,
     )
     binds = rest_to_native(skeleton, scale)
-    clips_low = {k.lower() for k in clips}
-    has_ranged_slot = any(b.get("range_type", 1) >= 2 for b in weapon_bindings.values())
-    forward_ranged_clip = (
-        _pick_best_forward_ranged_clip(clips, skeleton, scale)
-        if (has_ranged_slot and "rangeatk_00_front" not in clips_low and "rangeatk_01_front" not in clips_low)
-        else None
-    )
     idle_name = state_clips["wait"]
     raw_tracks_cache: dict[str, tuple[dict[str, ani_format.BoneTrack], int]] = {}
     floor_shift_y = 0.0
@@ -2817,7 +2701,13 @@ def _compile_rigged_form(
             ),
         }
 
-    use_1stgen_retarget = baseline is not None and _can_retarget(binds, family_key, is_tread)
+    use_1stgen_retarget = (
+        baseline is not None and _can_retarget(binds, family_key, is_tread)
+        and _stock_mod_is_upright_biped(stock_mod) and not is_transformed_ma
+    )
+    vehicle = None
+    if baseline is not None and not use_1stgen_retarget:
+        vehicle = VehicleRig(family_key, stock_mod, baseline, binds, wait_tracks)
     retarget_cache: dict[tuple[str, int], tuple[dict[str, ani_format.BoneTrack], int]] = {}
 
     def _get_retargeted(ref_m: mod_format.ModFile, stock_a: ani_format.AniFile, label_key: str) -> tuple[dict[str, ani_format.BoneTrack], int]:
@@ -2850,22 +2740,33 @@ def _compile_rigged_form(
             continue
 
         state_role = _state_role_for_action(sa_low)
-        allow_single_muzzle = not _slot_is_dual_muzzle(family_key, _attack_binding(sa_low, weapon_bindings))
 
-        direct_1stgen, src_clip_name = _action_source(
-            sa.name, clips, state_clips, weapon_bindings, stock_mod,
-            baseline, use_1stgen_retarget, forward_ranged_clip,
+        # Mobile armours can retain nominal thigh and foot joints even when
+        # their carrier is an aircraft. Use the actual shape on both sides.
+        carrier_action = vehicle and (
+            sa_low.startswith(("atk", "choice", "ready", "guard", "jump", "swap", "appear"))
+            or (sa_low.startswith(("wait", "run", "boost")) and is_transformed_ma)
+            # Tread and claw idles can hold a pose and then jump several
+            # engine units in one sample. Flying bodies also need the
+            # movement of the native carrier during a sustained run.
+            or (sa_low.startswith("wait") and (is_tread or "ball_k" in family_key))
+            or (sa_low.startswith("run") and not is_tread)
+            or (state_role == "win" and not state_clips["win"].lower().startswith(("win", "victory")))
         )
-        is_moving_fire = use_1stgen_retarget and sa_low.startswith(("atk02_run_", "atk03_run_", "atk04_run_"))
+        if carrier_action:
+            direct_1stgen, src_clip_name = (stock_mod, vehicle.read(sa)), None
+        else:
+            direct_1stgen, src_clip_name = _action_source(
+                sa.name, clips, state_clips, weapon_bindings, stock_mod,
+                baseline, use_1stgen_retarget,
+            )
 
         stock_nf: int | None = None
         if baseline is not None:
             try:
                 stock_nf = ani_format.parse_ani(baseline.read(sa.anim_file.replace("\\", "/").lower())).num_frames
-            except (ValueError, KeyError, FileNotFoundError):
-                if state_role != "combat":
-                    raise
-                stock_nf = None
+            except (ValueError, KeyError, FileNotFoundError) as exc:
+                raise ValueError(f"Missing original action clock: {sa.name}") from exc
 
         src_events_for_action = sa.events
         src_nf_for_events = stock_nf
@@ -2875,75 +2776,34 @@ def _compile_rigged_form(
             if state_role != "combat":
                 used_states[state_role] = f"stock:{sa_low}"
             src_clip_name = f"1stgen:{sa_low}:{st_a.num_frames}"
+            if carrier_action:
+                src_clip_name = f"vehicle:{sa_low}:{st_a.num_frames}"
             mode_tag = "1stgen"
             target_nf = max(1, st_a.num_frames)
             cache_key = (src_clip_name, mode_tag, target_nf, state_role)
             time_scale = 1.0
             if cache_key not in clip_ani_blobs:
-                rt_1st, nf_1st = _get_retargeted(ref_m, st_a, sa_low)
+                if carrier_action:
+                    rt_1st, nf_1st = vehicle.transfer(st_a), st_a.num_frames
+                else:
+                    rt_1st, nf_1st = _get_retargeted(ref_m, st_a, sa_low)
                 if state_role != "combat":
                     rt_1st = _clamp_pedestal_tracks(rt_1st, wait_tracks)
-                if state_role == "choice":
+                if not carrier_action and (state_role in ("choice", "wait") or sa_low.startswith("atk01")):
                     rt_1st = _fit_ready_grip(form, ref_m, st_a, stock_raw, model_obj, binds, rt_1st)
                 ani_obj = ani_format.build_ani(binds, rt_1st, num_frames=nf_1st)
                 clip_ani_blobs[cache_key] = (ani_format.serialize_ani(ani_obj), ani_obj.num_frames)
-            # If falling back from exotic stock_mod (e.g. wing boosters 13..20) onto 0209.mod boost/jump, use 0209's clean events
-            if sa_low.startswith(("boost", "jump")) and ref_m is not stock_mod:
-                ref_anim = next((ra for ra in ref_m.animations if ra.name.lower() == sa_low), None)
-                if ref_anim is not None and ref_anim.events is not None:
-                    src_events_for_action = ref_anim.events
-                    src_nf_for_events = target_nf
-        elif is_moving_fire:
-            raw_tracks, _ = _get_raw_tracks(src_clip_name)
-            dir_action = "run_left" if "left" in sa_low else ("run_right" if "right" in sa_low else ("run_backward" if "back" in sa_low else "run_forward"))
-            walk_pick = pick_stock_motion_for_action(dir_action, stock_mod, baseline)
-            if walk_pick is not None:
-                ref_w, st_w = walk_pick
-                leg_tr, leg_nf = _get_retargeted(ref_w, st_w, dir_action)
-                mode_tag = f"splice:{dir_action}"
-                target_nf = leg_nf
-                cache_key = (src_clip_name, mode_tag, target_nf, state_role)
-                upper_duration = max(
-                    (keys[-1][0] for tr in raw_tracks.values() for keys in (tr.translation, tr.rotation) if keys),
-                    default=0.0,
-                )
-                time_scale = (leg_nf - 1) / (ani_format.FPS * upper_duration) if leg_nf > 1 and upper_duration > 1e-5 else 1.0
-                if cache_key not in clip_ani_blobs:
-                    sp_tracks, sp_nf = splice_moving_fire_legs(raw_tracks, leg_tr, leg_nf, binds)
-                    ani_obj = ani_format.build_ani(binds, sp_tracks, num_frames=sp_nf)
-                    clip_ani_blobs[cache_key] = (ani_format.serialize_ani(ani_obj), ani_obj.num_frames)
-            else:
-                mode_tag = "raw"
-                target_nf = None
-                cache_key = (src_clip_name, mode_tag, target_nf, state_role)
-                time_scale = 1.0
-                if cache_key not in clip_ani_blobs:
-                    ani_obj = ani_format.build_ani(binds, raw_tracks, num_frames=None)
-                    clip_ani_blobs[cache_key] = (ani_format.serialize_ani(ani_obj), ani_obj.num_frames)
+            # The reference supplies poses only. The equipped unit always
+            # owns the event clock, even when a locomotion rig is shared.
         else:
             raw_tracks, natural_nf = _get_raw_tracks(src_clip_name)
             mode_tag = "raw"
             target_nf = None
-            # Special rigs have no upright counterpart. Keep the original room
-            # timeline for their neutral pose and its mechanical sound cues.
-            if stock_nf and (state_role == "choice" or (
-                state_role == "win" and not src_clip_name.lower().startswith(("win", "victory"))
-            )):
+            # Fit the visual to the original action duration, never relocate
+            # native gameplay callbacks to fit a different visual.
+            if stock_nf and not (state_role == "win" and src_clip_name.lower().startswith(("win", "victory"))):
                 mode_tag = "scale" if natural_nf != stock_nf else "raw"
                 target_nf = stock_nf
-            elif stock_nf is not None and sa_low.startswith(("change", "swap", "atk", "boost", "down", "groggy", "damage", "hit", "jump")):
-                if src_clip_name == idle_name and natural_nf > stock_nf:
-                    mode_tag = "slice"
-                    target_nf = max(1, stock_nf)
-                elif sa_low.startswith("swap") and natural_nf > 12:
-                    mode_tag = "slice"
-                    target_nf = max(1, min(stock_nf, 12))
-                elif sa_low.startswith(("change", "swap")) and natural_nf > max(stock_nf, 30):
-                    mode_tag = "scale"
-                    target_nf = max(1, stock_nf)
-                elif sa_low.startswith(("atk", "boost", "down", "groggy", "damage", "hit", "jump")) and natural_nf > max(stock_nf * 2, 45):
-                    mode_tag = "scale"
-                    target_nf = max(stock_nf, 30)
 
             tilt_dir = sa_low if (not use_1stgen_retarget and sa_low.startswith("run_")) else None
             if tilt_dir is not None:
@@ -2964,13 +2824,13 @@ def _compile_rigged_form(
                 clip_ani_blobs[cache_key] = (ani_format.serialize_ani(ani_obj), ani_obj.num_frames)
 
         ani_bytes, num_frames = clip_ani_blobs[cache_key]
+        action_origins[sa.name] = src_clip_name
         if sa_low.startswith("atk"):
             attack_clips[sa.name] = src_clip_name
         events = _retarget_events(
             src_events_for_action, sa.name, num_frames, weapon_bindings,
             stock_num_frames=src_nf_for_events, baseline=baseline, index=index, overlay=overlay, theme_color=theme_color,
             is_hover=is_hover, is_tread=is_tread, is_gn=is_gn,
-            allow_single_muzzle_only=allow_single_muzzle,
         )
         events = _ensure_sd2_action_audio(
             events, sa.name, num_frames, weapon_bindings,
@@ -3030,6 +2890,7 @@ def _compile_rigged_form(
         model_obj, form, index, resources, scale, weapon_bindings,
         baseline=baseline, stock_raw=stock_raw, stock_mod=stock_mod, theme_color=theme_color, overlay=overlay,
         target_body_h=target_body_h, has_baked_shield=has_baked_shield, family_key=family_key,
+        vehicle_joints=vehicle.mapping if vehicle else None,
     )
     has_bs = bool(equip_layout.get("has_beam_saber"))
     req_nodes = _referenced_event_nodes(model_obj.animations, include_saber_nodes=has_bs)
@@ -3050,6 +2911,8 @@ def _compile_rigged_form(
     equip_layout["effective_scale"] = eff_scale
     equip_layout["state_clips"] = used_states
     equip_layout["attack_clips"] = attack_clips
+    equip_layout["action_origins"] = action_origins
+    equip_layout["vehicle_joints"] = vehicle.mapping if vehicle else {}
     equip_layout["unresolved_sound_cues"] = {
         clip: [path for t, path in cues if t is None]
         for clip, cues in clip_sound_map.items() if any(t is None for t, _ in cues)
@@ -3244,13 +3107,11 @@ def _compile_static_stock_rig_form(
                 if state_role != "combat":
                     raise
                 stock_nf = 60
-        allow_single_muzzle = not _slot_is_dual_muzzle(family_key, _attack_binding(sa_low, weapon_bindings))
         new_events = (
             _retarget_events(
                 sa.events, sa.name, stock_nf, weapon_bindings,
                 baseline=baseline, index=index, overlay=overlay, theme_color=theme_color,
                 is_hover=is_hover, is_tread=is_tread, is_gn=is_gn,
-                allow_single_muzzle_only=allow_single_muzzle,
             )
             if sa.events is not None
             else None
@@ -3586,6 +3447,10 @@ def compile_full_roster(
                     w_row = {col: w_dec[col] for col in WEAPON_COLUMNS if col != "WeaponName"}
                     w_row["WeaponNo"] = nwid
                     w_row["WeaponName"] = f"SD2_{nwid}_{cw['slot']}"[:48]
+                bindings["native_actions"] = verify_weapon(sw_raw, wbin, nwid)
+                bindings["source_slot"] = cw["slot"]
+                if fam["family_key"] == "sd2_freedom_gundam" and cw["slot"] == 3:
+                    bindings["body_fire_clip"] = "RangeAtk_00_Front"
                 weapon_bindings[cw["slot"]] = bindings
                 slot_to_new_wid[cw["slot"]] = nwid
                 compiled_weapons.append({
@@ -3598,7 +3463,7 @@ def compile_full_roster(
                 })
 
             theme_color = next(iter(weapon_bindings.values()), {}).get("color", "pink")
-            weapon_bindings = _bind_attack_variants(stock_mod, stock_raw, weapon_bindings)
+            bind_banks(weapon_bindings)  # reject ambiguous weapon ownership before compiling any clips
 
             mode_used = ""
             has_blend_roots = False
@@ -3666,6 +3531,14 @@ def compile_full_roster(
                 stock_mod, parsed_final, res_map, baseline, equip_layout.get("state_clips", {}),
             )
             presentation["unresolved_sound_cues"] = equip_layout.get("unresolved_sound_cues", {})
+            presentation["clocks"] = verify_clocks(
+                stock_mod, parsed_final, res_map, baseline, equip_layout.get("action_origins", {}),
+            )
+            presentation["mounts"] = equip_layout.get("mounts", {})
+            presentation["vehicle_joints"] = equip_layout.get("vehicle_joints", {})
+            presentation["weapon_actions"] = {
+                str(slot): b["native_actions"] for slot, b in weapon_bindings.items()
+            }
             _collect_event_resource_closure(parsed_final, form_resources, overlay_blobs, blob_store)
 
             for zp in [p for p in list(form_resources) if p.endswith(".zfx")]:
@@ -3765,32 +3638,23 @@ def compile_full_roster(
             ubuf[0xE7A:0xF42] = b"\0" * (0xF42 - 0xE7A)
 
             final_low = {n.casefold(): n for n in final_names}
-            ranged_muzzles = equip_layout.get("ranged_muzzle_nodes", [])
+            launch = equip_layout.get("mounts", {}).get("slots", {})
             melee_att_dummy = equip_layout.get("melee_att_dummy") or equip_layout.get("saber_dummy")
             fb_ranged = equip_layout.get("fallback_ranged_muzzle")
             for s in range(4):
                 raw_att = ubuf[0x902 + s * 200: 0x902 + (s + 1) * 200].decode("utf-16-le", "ignore").split("\0", 1)[0].strip()
                 toks = [final_low[t.strip().casefold()] for t in raw_att.split(";") if t.strip() and t.strip().casefold() in final_low]
                 wb_s = weapon_bindings.get(s + 1)
-                is_melee_slot = (s in (0, 3)) or (wb_s is not None and wb_s.get("range_type", 1) == 1)
-                if is_melee_slot:
+                if s == 3 or (wb_s and wb_s["range_type"] == 1):
                     if melee_att_dummy and melee_att_dummy.casefold() in final_low:
                         toks = [final_low[melee_att_dummy.casefold()]]
-                    elif not toks and fb_ranged and fb_ranged.casefold() in final_low:
-                        toks = [final_low[fb_ranged.casefold()]]
-                elif s in (1, 2):
-                    is_dual_m = _slot_is_dual_muzzle(fam["family_key"], wb_s)
-                    if not is_dual_m:
-                        if s == 2 and len(ranged_muzzles) >= 2 and equip_layout.get("ranged2_meshes"):
-                            toks = [ranged_muzzles[1]]
-                        elif ranged_muzzles:
-                            toks = [ranged_muzzles[0]]
-                        elif toks:
-                            toks = [toks[0]]
-                    elif not toks and ranged_muzzles:
-                        toks = [ranged_muzzles[0]]
-                    if not toks and fb_ranged and fb_ranged.casefold() in final_low:
-                        toks = [final_low[fb_ranged.casefold()]]
+                elif wb_s:
+                    confirmed = launch.get(s + 1)
+                    if confirmed:
+                        toks = confirmed
+                    elif (not toks and fb_ranged and not raw_att and not launch
+                          and s + 1 not in equip_layout.get("mounts", {}).get("independent_projectiles", [])):
+                        toks = [fb_ranged]
                 _wchar(ubuf, 0x902 + s * 200, 200, _join_fit(toks, 200))
 
             if struct.unpack_from("<H", ubuf, 0xF42)[0] == 0:
@@ -3864,6 +3728,7 @@ def compile_full_roster(
 
     # Refresh fx_report with any lazy event remaps generated during compile
     fx_report = {
+        **fx_report,
         "zfx_count": sum(1 for p in overlay_blobs if p.endswith(".zfx")),
         "txr_count": sum(1 for p in fx_overlay if p.endswith(".txr")),
         "mod_count": sum(1 for p in fx_overlay if p.endswith(".mod")),

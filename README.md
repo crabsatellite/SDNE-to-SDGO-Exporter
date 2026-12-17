@@ -53,7 +53,7 @@ python -B -m sdne_export units `
 
 - `presentation.weapon_actions` 保存每个槽位的原始动作组、连段和攻速。武器改写只允许变更编号及五个视听资源字段。
 - `presentation.clocks` 给出动作来源、动画文件、帧数、原生派发、速度变化及位移事件数量。程序会重新解析成品，核对攻击和移动的帧数、事件顺序和参数。声音播放、命中判定、连段窗口和移动控制各自保留。
-- `presentation.mounts` 区分外置枪口、内置炮口、枪管端面估计和按一代关节偏移适配的发射点。`rejected` 说明哪些二代挂点证据不足，`native_adaptations` 记录一代替代位置，`unresolved` 列出仍无对应位置的槽。浮游炮自行发射。
+- `presentation.mounts` 区分外置枪口、内置炮口、枪管端面估计和按一代关节偏移适配的发射点。`rejected` 说明哪些二代挂点证据不足，`native_adaptations` 记录一代替代位置，`unresolved` 列出仍无对应位置的槽。浮游炮自行发射。带有浮游炮的武器还会在 `presentation.funnel_nodes` 中列出按原版发射顺序保留的节点，导出时核对数量和模型节点是否齐全。
 - `compile-report.json` 的 `fx_report.audio_levels` 记录音量参照、增益和峰值限制。按最响的 50 毫秒窗口匹配有对应参照的音效，其他波形维持原电平。
 
 导出回执能核对资源和原生时序。实战还需要观察持续位移、出刀、接续、接触、实际扣血、受击效果和收招，对照超出距离的挥空。射击应在侧面检查枪口和光束，声音要核对实际播放和混音。扣弹或进入攻击状态不足以证明命中。

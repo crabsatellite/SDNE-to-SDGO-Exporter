@@ -100,3 +100,35 @@ def verify_clocks(stock, candidate, resources, baseline, chosen):
         result[name] = dict(native=native, output=output, frames=baked.num_frames,
                             source=chosen.get(name, "stock"), **describe_clock(action.events))
     return result
+
+
+def restore_funnel_nodes(unit, original, model, weapons):
+    """Preserve the launcher's ordered node table and its related rack fields.
+
+    The client reads the weapon display row as an indexed list for these
+    range types. A generic equipment visibility string cannot replace it.
+    """
+    available = {node.name.casefold() for node in model.nodes}
+    launchers = {}
+    for slot, weapon in weapons.items():
+        if weapon[106] not in (4, 6, 7):
+            continue
+        if slot not in (1, 2, 3):
+            raise ValueError("Funnel launcher must use an ordinary slot")
+        offset = 0x326 + 300 * (slot - 1)
+        raw = mod_format.decode_wstr(original[offset:offset + 300])[0].strip()
+        names = [name.strip() for name in raw.rstrip(";").split(";")]
+        count = struct.unpack_from("<H", weapon, 124)[0]
+        if not count or len(names) < count or any(not name for name in names):
+            raise ValueError(f"Incomplete funnel launch list in slot {slot}: expected {count} entries")
+        missing = [name for name in names if name.casefold() not in available]
+        if missing:
+            raise ValueError(f"Missing funnel model nodes in slot {slot}: {missing}")
+        unit[offset:offset + 300] = original[offset:offset + 300]
+        launchers[slot] = names
+    if launchers:
+        # The companion rack list is used for returning emitters and
+        # switching weapons. A melee-tip fallback must never replace it.
+        for start, size in ((0x6AA, 300), (0xB5A, 200), (0xCEA, 200), (0xE7A, 200)):
+            unit[start:start + size] = original[start:start + size]
+    return launchers

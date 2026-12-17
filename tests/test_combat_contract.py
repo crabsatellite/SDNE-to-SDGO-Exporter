@@ -71,6 +71,31 @@ class WeaponBanks(unittest.TestCase):
                 compiler._action_source("atk01_stay02", {"Skill_01": 1}, {"wait": "Idle"}, {}, model(None), object(), True)
 
 
+class FunnelTimeline(unittest.TestCase):
+    def test_preserves_ordered_launcher_entries_and_rack(self):
+        original = bytearray(4976)
+        original[0x57E:0x6AA] = mod.encode_wstr("left;right", 300)
+        original[0xE7A:0xF42] = mod.encode_wstr("left;right", 200)
+        original[0xB5A:0xC22] = mod.encode_wstr("left", 200)
+        raw = bytearray(1871)
+        raw[106] = 6
+        struct.pack_into("<H", raw, 124, 2)
+        model = mod.ModFile(nodes=[mod.Node(name="right"), mod.Node(name="left")])
+        unit = bytearray(4976)
+        self.assertEqual(bank.restore_funnel_nodes(unit, original, model, {3: raw}), {3: ["left", "right"]})
+        self.assertEqual(unit, original)
+        with self.assertRaisesRegex(ValueError, "Missing funnel"):
+            bank.restore_funnel_nodes(unit, original, mod.ModFile(), {3: raw})
+        struct.pack_into("<H", raw, 124, 3)
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            bank.restore_funnel_nodes(unit, original, model, {3: raw})
+
+    def test_no_funnel_preserves_ordinary_setup(self):
+        unit = bytearray(4976)
+        self.assertEqual(bank.restore_funnel_nodes(unit, b" " * 4976, mod.ModFile(), {2: weapon([])}), {})
+        self.assertFalse(any(unit))
+
+
 class NativeTimeline(unittest.TestCase):
     def test_replacing_sound_preserves_dispatch_and_terminal_frames(self):
         events = mod.FrameEvents(

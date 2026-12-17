@@ -21,7 +21,7 @@ from owner.units.effect_resources import texture_carriers
 from owner.units.repository import ITEM_COLUMNS, UNIT_COLUMNS, WEAPON_COLUMNS
 
 from .animation_events import extract_unit_clip_sounds
-from .combat_contract import bind_banks, verify_clocks, verify_weapon
+from .combat_contract import bind_banks, restore_funnel_nodes, verify_clocks, verify_weapon
 from . import beam_binding
 from .attachments import DUMMY_CUBE_SHA256
 from .candidate import AXIS, _collect_tracks, _material_paths, _xml_materials, resolve_missing_materials, rest_to_native
@@ -3666,6 +3666,12 @@ def compile_full_roster(
 
             if mode_used == "rigged":
                 ubuf[0xFC1:0xFC3] = b"\x01\x00" if has_blend_roots else b"\x00\x00"
+            launchers = restore_funnel_nodes(
+                ubuf, stock_raw, parsed_final,
+                {w["slot"]: blob_store[w["record_sha256"]] for w in compiled_weapons},
+            )
+            if launchers:
+                presentation["funnel_nodes"] = launchers
             unit_raw = bytes(ubuf)
             codec.decode_unit(unit_raw)
             udigest = sha256(unit_raw).hexdigest()

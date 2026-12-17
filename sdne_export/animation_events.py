@@ -191,58 +191,77 @@ def _parse_targets_resilient(data: bytes, offset: int, version: int) -> dict[int
     return sounds
 
 
-def extract_unit_clip_sounds(index, model_path: str, anim_paths: list[str]) -> dict[str, list[tuple[float | None, str]]]:
-    """Return `{clip_name_lower: [(seconds_or_None, resolved_sd2_sound_path)]}` from unit `.event` + `.vtra` files."""
-    candidates: list[str] = []
-    seen_stems: set[str] = set()
-    for src in [model_path] + list(anim_paths or []):
-        stem = src.rsplit(".", 1)[0]
-        for cand in (stem, stem.replace("_all", "")):
-            low = cand.lower()
-            if low not in seen_stems:
-                seen_stems.add(low)
-                candidates.append(cand)
+def extract_unit_clip_sounds(
+    index, model_path: str, anim_paths: list[str], *,
+    clip_sources: dict[str, str] | None = None,
+) -> dict[str, list[tuple[float | None, str]]]:
+    """Join sound bindings to the selected animation library, preserving repeat cues.
 
-    event_times: dict[tuple[str, str], list[float]] = {}
-    for cand in candidates:
-        vp = cand + ".vtra"
-        if not index.resolve(vp):
-            continue
-        try:
-            vtra = parse_transition_events(index.read(vp))
-            for clip in vtra.get("clips", []):
-                cname = clip["name"].lower()
-                for ev in clip.get("events", []):
-                    event_times.setdefault((cname, ev["name"].lower()), []).append(float(ev["seconds"]))
-        except Exception:
-            continue
+    None denotes an unresolved clock. Callers must never guess its position.
+    Integrity and format failures propagate instead of producing silent exports.
+    """
+    def stem(path: str) -> str:
+        return path.replace("/", "\\").rsplit(".", 1)[0].lower()
 
-    clip_sounds: dict[str, list[tuple[float | None, str]]] = {}
-    for cand in candidates:
-        ep = cand + ".event"
-        if not index.resolve(ep):
+    def variants(base: str) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((base, base.removesuffix("_all"))))
+
+    model = stem(model_path)
+    sources = {key.lower(): stem(path) for key, path in (clip_sources or {}).items()}
+    banks = dict.fromkeys(b for path in [model_path, *anim_paths] for b in variants(stem(path)))
+    clocks: dict[tuple[str, str, str], list[float]] = {}
+    for bank in banks:
+        path = bank + ".vtransition"
+        if not index.resolve(path):
             continue
-        try:
-            raw = index.read(ep)
-            eb = parse_effect_bindings(raw)
-            ver = eb["version"]
-            snd_targets = _parse_targets_resilient(raw, eb["unparsed_effect_table"]["offset"], ver)
-            for cname, events in eb["clips"].items():
-                clow = cname.lower()
-                for ename, bindings in events.items():
-                    times = event_times.get((clow, ename.lower()), [])
-                    t_sec = times[0] if times else None
-                    for b in bindings:
-                        tid = b["words"][1] if ver == 3 else b["words"][0]
-                        res = snd_targets.get(tid)
-                        if not res or index.resolve(res) is None:
-                            continue
-                        existing = clip_sounds.setdefault(clow, [])
-                        if (t_sec, res) not in existing:
-                            existing.append((t_sec, res))
-        except Exception:
+        for clip in parse_transition_events(index.read(path))["clips"]:
+            library = stem(clip["library"]).rsplit("\\", 1)[-1]
+            if library != bank.rsplit("\\", 1)[-1]:
+                continue
+            for event in clip["events"]:
+                key = (bank, clip["name"].lower(), event["name"].lower())
+                clocks.setdefault(key, []).append(event["seconds"])
+
+    result: dict[str, list[tuple[float | None, str]]] = {}
+    for bank in banks:
+        path = bank + ".event"
+        if not index.resolve(path):
             continue
-    return clip_sounds
+        data = index.read(path)
+        parsed = parse_effect_bindings(data)
+        version = parsed["version"]
+        targets = _parse_targets_resilient(data, parsed["unparsed_effect_table"]["offset"], version)
+        for name, events in parsed["clips"].items():
+            clip = name.lower()
+            if clip_sources is not None and clip not in sources:
+                continue
+            selected = variants(sources.get(clip, bank))
+            # A model can bind events on a clip borrowed from a common library.
+            if bank not in selected and bank not in variants(model):
+                continue
+            for event, bindings in events.items():
+                times = next((clocks[b, clip, event.lower()] for b in selected
+                              if (b, clip, event.lower()) in clocks), [None])
+                for binding in bindings:
+                    words = binding["words"]
+                    if version == 3 and words[0] != 4:
+                        continue
+                    sound = targets.get(words[version - 2])
+                    if not sound:
+                        continue
+                    if index.resolve(sound) is None:
+                        raise FileNotFoundError(f"{path}: missing sound {sound} for {name}/{event}")
+                    out = result.setdefault(clip, [])
+                    for t in times:
+                        if (t, sound) not in out:
+                            out.append((t, sound))
+    for cues in result.values():
+        # A legacy event alias and its renamed event can target the same
+        # sound. Retain every distinct timed occurrence, never add a guess.
+        timed = {sound for t, sound in cues if t is not None}
+        cues[:] = [(t, sound) for t, sound in cues if t is not None or sound not in timed]
+        cues.sort(key=lambda cue: math.inf if cue[0] is None else cue[0])
+    return result
 
 
 def parse_effect_targets(data: bytes, offset: int) -> list[dict]:

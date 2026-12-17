@@ -174,7 +174,7 @@ def _canonical_0209_bundle(baseline_root: str) -> tuple[mod_format.ModFile, dict
 
 def _stock_mod_is_upright_biped(mod_obj: mod_format.ModFile) -> bool:
     nodes = {n.name: n for n in mod_obj.nodes}
-    req = {"Bipcore", "Bip03A", "BipL11", "BipL12", "BipR11", "BipR12"}
+    req = {"Bipcore", "Bip03A", "BipL11", "BipL12", "BipL13", "BipR11", "BipR12"}
     if not req <= nodes.keys():
         return False
     p_l11 = np.asarray(nodes["BipL11"].world_tm, dtype=np.float64).reshape(4, 4)[3, :3]
@@ -186,10 +186,10 @@ def pick_stock_motion_for_action(
     action_name: str,
     stock_mod: mod_format.ModFile,
     baseline: Baseline,
+    *, own_only: bool = False,
 ) -> tuple[mod_format.ModFile, ani_format.AniFile] | None:
-    """Return `(ref_mod, stock_ani)` for a non-attack locomotion/reaction action, or None."""
+    """Select an eligible reference clip, optionally forbidding the shared donor."""
     low = action_name.lower()
-    ref_0209, anis_0209 = _canonical_0209_bundle(str(baseline.root))
 
     # Prefer the unit's own stock_mod animation for hit/down/knockdown/boost/run if its skeleton is canonical upright biped.
     if _stock_mod_is_upright_biped(stock_mod):
@@ -204,6 +204,9 @@ def pick_stock_motion_for_action(
             except Exception:
                 pass
 
+    if own_only:
+        return None
+    ref_0209, anis_0209 = _canonical_0209_bundle(str(baseline.root))
     if low in anis_0209:
         return ref_0209, anis_0209[low]
     if low.startswith("run"):
@@ -241,6 +244,8 @@ def pick_stock_motion_for_action(
 
 def sd2_supports_bipedal_retarget(binds: list[ani_format.SkeletonBone]) -> bool:
     names = {b.name for b in binds}
+    if not names.intersection({"Bip001 L Foot", "Bip01 L Foot", "Bip001 L Calf", "Bip01 L Calf"}):
+        return False
     return (
         {"Bip001 Pelvis", "Bip001 Spine", "Bip001 L Thigh", "Bip001 R Thigh"} <= names
         or {"Bip01 Pelvis", "Bip01 Spine", "Bip01 L Thigh", "Bip01 R Thigh"} <= names
@@ -279,7 +284,9 @@ def retarget_stock_ani_to_sd2(
     pelvis_name = "Bip001 Pelvis" if "Bip001 Pelvis" in sd2_idx_by_name else "Bip01 Pelvis"
     l_thigh_name = "Bip001 L Thigh" if "Bip001 L Thigh" in sd2_idx_by_name else "Bip01 L Thigh"
     r_thigh_name = "Bip001 R Thigh" if "Bip001 R Thigh" in sd2_idx_by_name else "Bip01 R Thigh"
-    l_foot_name = "Bip001 L Foot" if "Bip001 L Foot" in sd2_idx_by_name else ("Bip001 L Calf" if "Bip001 L Calf" in sd2_idx_by_name else "Bip01 L Calf")
+    l_foot_name = next(name for name in (
+        "Bip001 L Foot", "Bip01 L Foot", "Bip001 L Calf", "Bip01 L Calf",
+    ) if name in sd2_idx_by_name)
     pelvis_idx = sd2_idx_by_name[pelvis_name]
     sd2_leg_len = max(
         1.0,

@@ -1009,18 +1009,12 @@ def pick_event_sound(
     is_hover: bool = False,
     is_tread: bool = False,
     is_gn: bool = False,
-) -> str:
-    """Pick an authored SD2 .zsd sound for a .mod animation event so no 1st-gen .zsd remains."""
+) -> str | None:
+    """Choose a movement cue or the fire sound of the actual weapon slot."""
     low = action_name.lower()
     if low.startswith("atk") and binding and binding.get("fire_sfx") and binding["fire_sfx"] in overlay:
         return binding["fire_sfx"]
-    if low.startswith(("choice", "ready", "appear")):
-        cand = "sdrs/sd2s_ready.zsd"
-    elif low.startswith(("win", "victory")):
-        cand = "sdrs/sd2s_transam.zsd" if is_gn else "sdrs/sd2s_nt.zsd"
-    elif low.startswith("lose"):
-        cand = "sdrs/sd2s_down.zsd"
-    elif low.startswith("change"):
+    if low.startswith("change"):
         cand = "sdrs/sd2s_chg.zsd"
     elif low.startswith("swap"):
         cand = "sdrs/sd2s_draw1.zsd"
@@ -1041,8 +1035,8 @@ def pick_event_sound(
     elif "land" in low:
         cand = "sdrs/sd2s_land.zsd"
     else:
-        cand = "sdrs/sd2s_ready.zsd"
-    return cand if cand in overlay else ("sdrs/sd2s_hit.zsd" if "sdrs/sd2s_hit.zsd" in overlay else "sdrs/sd2s_beam.zsd")
+        return None
+    return cand if cand in overlay else None
 
 
 def _unit_theme_color(family_key: str, source_vpfx: list[str]) -> str:
@@ -1063,12 +1057,71 @@ def _unit_theme_color(family_key: str, source_vpfx: list[str]) -> str:
 
 _ARCHETYPE_SOUND_TOKENS: dict[str, tuple[str, ...]] = {
     "melee_beam": ("beamsaber", "saber", "beamsword", "beamaxe", "brandish"),
-    "melee_phys": ("sword", "tonfa", "brandish", "punch", "kick", "fight", "god_0", "godfinger", "counter", "tackle"),
+    "melee_phys": ("tonfa", "punch", "kick", "fight", "god_0", "godfinger", "tackle"),
+    "blade": ("sword", "brandish"),
+    "shield": ("shieldatk",),
     "mega_beam": ("megaparticle", "mega_", "loofbeam", "apsaras_atk", "chargeshot", "fullburst", "beamrifle_pow"),
-    "beam_rifle": ("beamrifle", "beamspray", "gnbeam", "railgun", "beam.mp3", "001_beam", "002_beam", "015_rail"),
-    "heavy_ballistic": ("bazooka", "cannon", "missile", "mortar", "grenade", "rocket", "launcher"),
-    "machine_gun": ("machinegun", "machingun", "vulcan", "gatling", "headvulcan", "rifle"),
+    "beam_rifle": ("beamrifle", "beamspray", "gnbeam", "beam.mp3", "001_beam", "002_beam"),
+    "railgun": ("railgun", "linear"),
+    "cannon": ("cannon", "mortar"),
+    "launcher": ("grenade", "missile", "rocket", "launcher", "bazooka"),
+    "machine_gun": ("machinegun", "machingun", "vulcan", "gatling", "headvulcan"),
 }
+
+
+def ballistic_class(name: str) -> str:
+    """Resolve specific compound names before generic cannon terminology."""
+    if any(k in name for k in ("火神", "机枪", "机炮", "机关加农", "指炮")):
+        return "machine_gun"
+    if any(k in name for k in ("磁轨", "线性")):
+        return "railgun"
+    if any(k in name for k in ("火箭", "榴弹", "导弹", "飞弹", "发射统", "铁拳")):
+        return "launcher"
+    if any(k in name for k in ("加农", "炮", "砲", "爆")):
+        return "cannon"
+    return "native"
+
+
+_DEFAULT_AUDIO = {
+    "melee_beam": ("saber", "h_sb"),
+    "melee_phys": ("tonfa", "h_pun"),
+    "blade": ("draw1", "h_swd"),
+    "shield": ("draw1", "h_shd"),
+    "machine_gun": ("mg", "h_mg"),
+    "cannon": ("bz", "h_bz"),
+    "launcher": ("bz", "h_bz"),
+    "mega_beam": ("mega", "h_mgp"),
+    "beam_rifle": ("beam", "h_br"),
+}
+
+
+def weapon_sound_class(name: str, range_type: int, hit_type: int) -> str:
+    if "火神" in name:
+        return "machine_gun"
+    if "光束短剑" in name:
+        return "melee_beam"
+    if range_type == 1 and hit_type == 1:
+        if any(k in name for k in ("光束", "GN剑", "等离子")):
+            return "melee_beam"
+        if "盾" in name:
+            return "shield"
+        if any(k in name for k in ("刀", "剑", "斧", "刃", "菊一文字", "破甲者")):
+            return "blade"
+        return "melee_phys"
+    if hit_type == 3:
+        return "mega_beam" if range_type >= 3 else "beam_rifle"
+    return ballistic_class(name)
+
+
+def matches_fire_sound(path: str, archetype: str) -> bool:
+    name = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if name.startswith(("5", "9", "15")) or "hit" in name or "guard" in name:
+        return False
+    if archetype == "beam_rifle" and ("saber" in name or "pow" in name):
+        return False
+    if archetype == "blade" and "beamsword" in name:
+        return False
+    return any(tok in name for tok in _ARCHETYPE_SOUND_TOKENS.get(archetype, ()))
 
 
 def _pick_unit_fire_sound(
@@ -1080,18 +1133,9 @@ def _pick_unit_fire_sound(
     baseline: Baseline | None = None,
     overlay: dict[str, bytes] | None = None,
 ) -> str:
-    tokens = _ARCHETYPE_SOUND_TOKENS.get(archetype, ())
     for s in source_sounds or []:
         leaf = s.replace("/", "\\").rsplit("\\", 1)[-1].lower()
-        if leaf.startswith(("5", "9", "15")) or "hit" in leaf or "guard" in leaf:
-            continue
-        if archetype == "beam_rifle" and "saber" in leaf:
-            continue
-        if archetype == "machine_gun" and ("beam" in leaf or "saber" in leaf):
-            continue
-        if archetype == "heavy_ballistic" and ("beam" in leaf or "saber" in leaf or "mega" in leaf):
-            continue
-        if tokens and not any(tok in leaf for tok in tokens):
+        if not matches_fire_sound(s, archetype):
             continue
         if index is not None and baseline is not None and overlay is not None:
             ported = ensure_sd2_sound(s, index, baseline, overlay)
@@ -1133,19 +1177,12 @@ def weapon_patch_targets(
 
     z164 = None
     z224 = None
-    s288 = None
     m348 = None
-    s1465 = None
 
     if rtype == 1 and htype == 1:
         is_beam_melee = any(k in wname for k in ("军刀", "剑", "光束", "镰"))
         if has_224:
             z224 = f"fxrs/sd2fx_sl_{color}.zfx" if is_beam_melee else "fxrs/sd2fx_ml_std.zfx"
-        s288 = "sdrs/sd2s_h_sb.zsd" if is_beam_melee else "sdrs/sd2s_h_swd.zsd"
-        default_s = "sdrs/sd2s_saber.zsd" if any(k in wname for k in ("军刀", "剑", "斧", "镰")) else "sdrs/sd2s_tonfa.zsd"
-        arch = "melee_beam" if is_beam_melee else "melee_phys"
-        fire_sfx = _pick_unit_fire_sound(source_sounds, arch, default_s, index=index, baseline=baseline, overlay=overlay)
-        s1465 = fire_sfx
         if has_348:
             m348 = "mdrs/sd2pj_bld.mod"
         muzzle_fx = None
@@ -1156,23 +1193,11 @@ def weapon_patch_targets(
             if has_224:
                 ex_col = "pink" if color in ("red", "pink") else ("green" if color == "green" else ("blue" if color == "blue" else "orange"))
                 z224 = f"fxrs/sd2fx_ex_{ex_col}.zfx"
-            s288 = "sdrs/sd2s_h_mgp.zsd"
-            fire_sfx = _pick_unit_fire_sound(
-                source_sounds, "mega_beam", "sdrs/sd2s_mega.zsd" if "sdrs/sd2s_mega.zsd" in SD2_SOUNDS else "sdrs/sd2s_beam.zsd",
-                index=index, baseline=baseline, overlay=overlay,
-            )
-            s1465 = fire_sfx
         else:
             if has_164:
                 z164 = f"fxrs/sd2fx_br_{color}.zfx"
             if has_224:
                 z224 = f"fxrs/sd2fx_bh_{color}.zfx"
-            s288 = "sdrs/sd2s_h_br.zsd"
-            fire_sfx = _pick_unit_fire_sound(
-                source_sounds, "beam_rifle", "sdrs/sd2s_beam.zsd",
-                index=index, baseline=baseline, overlay=overlay,
-            )
-            s1465 = fire_sfx
         if has_348:
             m348 = "mdrs/sd2pj_bld.mod" if any(k in wname for k in ("回旋", "短剑", "斧", "标枪")) else "mdrs/sd2pj_lin.mod"
         muzzle_fx = f"fxrs/sd2fx_mz_{color}.zfx"
@@ -1185,12 +1210,6 @@ def weapon_patch_targets(
                 z164 = f"fxrs/sd2fx_br_{color}.zfx" if is_linear else "fxrs/sd2fx_bz_tr.zfx"
             if has_224:
                 z224 = "fxrs/sd2fx_ex_orange.zfx"
-            s288 = "sdrs/sd2s_h_bz.zsd"
-            fire_sfx = _pick_unit_fire_sound(
-                source_sounds, "heavy_ballistic", "sdrs/sd2s_bz.zsd",
-                index=index, baseline=baseline, overlay=overlay,
-            )
-            s1465 = fire_sfx
             if has_348:
                 if any(k in wname for k in ("回旋", "短剑", "斧")):
                     m348 = "mdrs/sd2pj_bld.mod"
@@ -1205,23 +1224,53 @@ def weapon_patch_targets(
                 z164 = "fxrs/sd2fx_mg_tr.zfx"
             if has_224:
                 z224 = "fxrs/sd2fx_mg_hit.zfx"
-            s288 = "sdrs/sd2s_h_mg.zsd"
-            fire_sfx = _pick_unit_fire_sound(
-                source_sounds, "machine_gun", "sdrs/sd2s_mg.zsd",
-                index=index, baseline=baseline, overlay=overlay,
-            )
-            s1465 = fire_sfx
             if has_348:
                 m348 = "mdrs/sd2pj_lin.mod"
         muzzle_fx = "fxrs/sd2fx_mz_gun.zfx"
 
+    # Select sound independently of the stock projectile geometry.
+    arch = weapon_sound_class(wname, rtype, htype)
+    # A rail/linear gun and a machine gun have distinct native sounds.
+    # Do not synthesize a substitute from another slot if there is no match.
+    native_fire = wd["fire_sound"].replace("\\", "/").lower()
+    native_hit = wd["hit_sound"].replace("\\", "/").lower()
+    if arch in _DEFAULT_AUDIO:
+        fire, hit = _DEFAULT_AUDIO[arch]
+        default_fire, default_hit = f"sdrs/sd2s_{fire}.zsd", f"sdrs/sd2s_{hit}.zsd"
+    else:
+        default_fire, default_hit = native_fire, native_hit
+    fire_sfx = _pick_unit_fire_sound(
+        source_sounds, arch, default_fire, index=index, baseline=baseline, overlay=overlay,
+    )
+    s288 = default_hit
+    if arch in _DEFAULT_AUDIO and index is not None and baseline is not None and overlay is not None:
+        # Prefer an available impact variant from the source list for this
+        # weapon class. A fire cue must never double as an impact.
+        tokens = {
+            "melee_beam": ("hit_beamsaber",),
+            "melee_phys": ("hit_punch", "hit_tackle"),
+            "blade": ("hit_sword",),
+            "shield": ("hit_shieldatk",),
+            "machine_gun": ("hit_railgun",),
+            "launcher": ("hit_bazooka",),
+            "cannon": ("hit_bazooka",),
+            "beam_rifle": ("hit_beamrifle", "hit_beam.", "hit_beam02"),
+            "mega_beam": ("hit_megaparticle", "hit_loopbeam"),
+        }[arch]
+        for path in source_sounds or []:
+            if any(token in path.lower() for token in tokens):
+                s288 = ensure_sd2_sound(path, index, baseline, overlay) or default_hit
+                break
+
     return {
+        "sound_class": arch,
+        "preserve_native_audio": arch not in _DEFAULT_AUDIO and fire_sfx == native_fire,
         "color": color,
         "z164": z164,
         "z224": z224,
         "s288": s288,
         "m348": m348,
-        "s1465": s1465,
+        "s1465": fire_sfx,
         "muzzle_fx": muzzle_fx,
         "fire_sfx": fire_sfx,
         "weapon_name": wname,

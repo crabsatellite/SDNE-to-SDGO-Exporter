@@ -33,10 +33,19 @@ python -B -m sdne_export units `
   --output "<path/to/sdne-units-out>"
 ```
 
-每个 `.sdunit.zip` 默认已完整打包，导入前无需手工补表：
+每个 `.sdunit.zip` 使用指定一代客户端作为资源基线，导入前无需手工补表。
 - 内置 `SDGO-Mod-Framework >= 1.16.89` 标准 `project.json`（`sdgo.unit-project` **`schema_version: 2`**，低于 `1.16.89` 的旧版管理器将直接拒绝导入）：预填全部 48 项机体服务端定义、23 项武器定义、机库根形态、`native-single-form-v1` / `native-linked-forms-v1` 变形类型、永久物品模板及商城「性能／使用」说明文字；
 - 内置自动渲染好的商城与扭蛋 PNG 图标；
-- 全量 `.mod`（含 `CFrameEventSys` `cmd=11` 3D 音效事件槽校验）、`.ani`、`.txr`、`.spr`、`.zfx`、`.zsd`（44.1 kHz 单声道非静音 PCM16 WAV）与 5 项武器音效/特效资源已通过框架 `archive.inspect_upload` 严格闭环校验，`external_refs` 必须为空，任何缺项或损坏均不允许导出/导入。
+- 通过框架 `archive.inspect_upload` 校验资源引用、模型 `cmd=11` 音效槽和新装入的 `.zsd`（44.1 kHz 单声道非静音 PCM16 WAV）。保留的一代音效由配套客户端提供。缺少配套资源会使校验失败。
+
+### 检查房间准备、胜利和攻击音效
+
+单机体导出在 `export-report.json` 的 `presentation` 下列出每个形态的结果。批量导出在 `deliverables-receipt.json` 的 `sdunit_packages.presentation` 下提供同一份信息。已有的旧包不会自动更新。
+
+- 房间准备保留一代参照的动作帧数和机械声触发点。能适配的双足骨架优先使用本形态的一代准备动作。特殊骨架使用兼容的准备或中立姿态。
+- 胜利优先使用专用胜利动作。没有该动作时优先检查一代参照，再使用中立姿态。`states` 列出实际选择，`room_audio` 和 `win_audio` 列出触发帧与声音路径。
+- 选定动作库的 `.vtransition` 提供时间，`.event` 提供声音绑定。保留多次触发和同帧的不同声音。发射与命中按武器槽区分。连射借用单发动作时保留原有射击次数。
+- `unresolved_sound_cues` 列出缺少可靠时间的绑定。`attacks_without_model_audio` 列出没有模型播放事件的攻击入口。武器或技能也可能负责发声，需要在游戏内分别核对。
 
 ## 第二步：将 `.sdunit.zip` 导入一代客户端／服务端（`SDGO Mod Manager`）
 
@@ -80,4 +89,4 @@ python -B -m sdne_export batch `
 python -B -m tests.smoke --framework "<path/to/SDGO-Mod-Framework>"
 ```
 
-测试脚本会核验仓库内无盘符路径、无游戏二进制资源、兼容索引拦截能力以及合成样本的模型／贴图转换闭环。
+测试脚本会核验仓库边界、兼容索引、合成模型及贴图转换，并检查准备时长、机械声、胜利动作、重复事件、连发和武器槽隔离。

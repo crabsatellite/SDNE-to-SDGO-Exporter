@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import struct
 import sys
+import unittest
 from tempfile import TemporaryDirectory
 
 REPO = Path(__file__).resolve().parents[1]
@@ -250,6 +251,9 @@ def main() -> None:
         verify_source_scope(tmp_root)
         verify_protocol_gate(tmp_root)
     verify_synthetic_conversion(framework)
+    suite = unittest.defaultTestLoader.discover(str(REPO / "tests"), pattern="test_presentation.py")
+    if not unittest.TextTestRunner().run(suite).wasSuccessful():
+        raise SystemExit(1)
     print("SMOKE_OK")
 
 

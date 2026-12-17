@@ -659,7 +659,13 @@ def build_sdunit_archives(
         zip_names.append(zip_name)
         max_bytes = max(max_bytes, len(raw_zip))
         count += 1
-    return {"count": count, "max_zip_bytes": max_bytes, "packages": zip_names}
+    return {
+        "count": count, "max_zip_bytes": max_bytes, "packages": zip_names,
+        "presentation": {
+            str(form["unit_id"]): form["presentation"]
+            for family in report["families"] for form in family["forms"] if "presentation" in form
+        },
+    }
 
 
 def assemble_batch_publication(

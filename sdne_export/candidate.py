@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+from functools import lru_cache
 from hashlib import sha256
 import json
 import io
@@ -164,26 +165,35 @@ def _xml_material_maps(index: AssetIndex, logical: str) -> dict[str, tuple[str, 
     return out
 
 
+@lru_cache(maxsize=4)
+def _reflection_level(index) -> float:
+    """Project the verified environment's mean radiance into the specular mask."""
+    from .reflection import cubemap_mean
+    name = "cubemap_Character_Default_Render.dds"
+    if not index.resolve(name):
+        return 0.0
+    return float(np.mean(cubemap_mean(index.read(name))))
+
+
 def _enhance_sd2_toon_albedo(
     raw_dds: bytes,
     normal_dds: bytes | None = None,
     spec_dds: bytes | None = None,
     diffuse_alpha: float = 0.4,
+    environment: float = 0.0,
 ) -> Image.Image:
-    """Lift dark HDR-authored SD2 diffuse maps into crisp 1st-gen cel-shaded albedos with panel relief."""
+    """Preserve base colour and approximate normal relief and masked reflection in the native material."""
     with Image.open(io.BytesIO(raw_dds)) as im:
         rgba_arr = np.asarray(im.convert("RGBA"), dtype=np.float32) / 255.0
     rgb = rgba_arr[..., :3].copy()
     alpha = rgba_arr[..., 3:4]
     h, w = rgb.shape[:2]
 
-    opaque = rgba_arr[..., 3] > 0.12
-    sample = rgb[opaque] if np.any(opaque) else rgb.reshape(-1, 3)
-    p88 = float(np.percentile(sample.max(axis=-1), 88)) if len(sample) else 0.9
-    gain = float(np.clip(0.925 / max(p88, 0.36), 1.0, 1.82))
-    lifted = rgb * gain
-    rgb = lifted / (1.0 + np.maximum(0.0, lifted - 0.86) * 0.42)
-
+    # Do not normalize the exposure independently per weapon and body part.
+    # Use the same light response for all pieces sharing the environment.
+    # The legacy renderer multiplies LDR albedo by its ambient lighting.
+    # Lift midtones with one smooth curve, leaving black and white fixed.
+    rgb *= 1.0 + 0.55 * (1.0 - rgb)
     if normal_dds is not None:
         try:
             with Image.open(io.BytesIO(normal_dds)) as nim:
@@ -208,7 +218,7 @@ def _enhance_sd2_toon_albedo(
                     s_im = s_im.resize((w, h), Image.Resampling.BILINEAR)
                 s_arr = np.asarray(s_im, dtype=np.float32) / 255.0
             spec_luma = 0.299 * s_arr[..., 0] + 0.587 * s_arr[..., 1] + 0.114 * s_arr[..., 2]
-            rgb = np.clip(rgb + spec_luma[..., None] * min(diffuse_alpha, 0.25) * 0.24, 0.0, 1.0)
+            rgb = np.clip(rgb + spec_luma[..., None] * diffuse_alpha * environment, 0.0, 1.0)
         except Exception:
             pass
 
@@ -271,7 +281,8 @@ def _material_paths(
                 path = index.root / "Data/Vision/Base/plainwhite.dds"
             if path is None or not path.is_file():
                 raise ValueError(f"Missing source diffuse texture: {logical}")
-            raw = unpack_tripack(path.read_bytes())
+            raw = (unpack_tripack(path.read_bytes()) if logical.casefold() == "plainwhite.dds" and path.parent.name == "Base"
+                   else index.read(logical))
             if problems := txr_format.validate(txr_format.parse(raw)):
                 raise ValueError(f"Unsupported source DDS {logical}: {problems}")
             name = f"txrs/{prefix}{len(texture_names):02d}.txr"
@@ -280,13 +291,13 @@ def _material_paths(
                 if nor_lp:
                     np_p = index.resolve(nor_lp)
                     if np_p is not None and np_p.is_file():
-                        nor_bytes = unpack_tripack(np_p.read_bytes())
+                        nor_bytes = index.read(nor_lp)
                 spec_bytes = None
                 if spec_lp:
                     sp_p = index.resolve(spec_lp)
                     if sp_p is not None and sp_p.is_file():
-                        spec_bytes = unpack_tripack(sp_p.read_bytes())
-                pixels = _enhance_sd2_toon_albedo(raw, nor_bytes, spec_bytes, diff_alpha)
+                        spec_bytes = index.read(spec_lp)
+                pixels = _enhance_sd2_toon_albedo(raw, nor_bytes, spec_bytes, diff_alpha, _reflection_level(index))
                 resources[name] = txr_format.build_png_txr(pixels.width, pixels.height, pixels.tobytes())
             else:
                 with Image.open(io.BytesIO(raw)) as image:

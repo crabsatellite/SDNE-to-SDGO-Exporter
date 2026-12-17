@@ -111,31 +111,22 @@ def _apply_uniform_armor_specular(model: mod_format.ModFile, start: int = 0) -> 
 
 
 def _apply_cel_armor_lighting(model: mod_format.ModFile, start: int = 0) -> None:
-    """Apply lifted cel-shaded diffuse, chromatic ambient, and live cubemap sheen onto armor."""
+    """Preserve author colours and use the stock specular path without a second uniform reflection."""
     for mat, kmat in zip(model.materials[start:], model.kudiz_materials[start:], strict=True):
         if any(mat.emissive[:3]) or any(kmat.emissive[:3]):
             continue
-        diff_rgb = tuple(min(1.0, float(c) * 1.16) for c in mat.diffuse[:3])
-        amb_rgb = tuple(c * 0.52 for c in diff_rgb)
-        mat.diffuse = kmat.diffuse = (*diff_rgb, mat.diffuse[3])
-        mat.ambient = kmat.ambient = (*amb_rgb, mat.ambient[3])
+        # In the source lighting pass ambient illuminates the coloured surface.
+        # The legacy fixed-function pass instead adds the ambient material
+        # directly. A neutral value on every part would turn the armour grey.
+        tint = tuple(min(1.0, (0.37 + a * 0.55) * d)
+                     for a, d in zip(mat.ambient[:3], mat.diffuse[:3], strict=True))
+        mat.ambient = kmat.ambient = (*tint, mat.ambient[3])
         mat.specular = kmat.specular = ARMOR_SPECULAR
         mat.power = kmat.power = ARMOR_SPECULAR_POWER
 
-    for node in model.nodes:
-        if node.mesh is None:
-            continue
-        if node.flags & (mod_format.FLAG_TWO_SIDED | mod_format.FLAG_SCREEN_ALPHA | mod_format.FLAG_ADDITIVE):
-            continue
-        mats_used = [g.material for g in node.mesh.groups if g.face_count > 0]
-        if mats_used and all(any(model.materials[mi].emissive[:3]) for mi in mats_used if mi < len(model.materials)):
-            continue
-        node.flags |= mod_format.FLAG_CUBEMAP
-        node.cubemap_color = 0x20000000
-
 
 def _add_cartoon_outline_hull(model: mod_format.ModFile, prefix: str, resources: dict[str, bytes]) -> None:
-    """Add a bone-parented inverted-hull cartoon ink outline matching SD2 TriPostProcessEdgeline."""
+    """Approximate the screen-space edge pass with a bone-parented inverted hull."""
     if len(model.materials) != len(model.kudiz_materials):
         raise ValueError("Outline hull requires aligned material tables")
     while len(model.materials) < 10:
@@ -170,7 +161,7 @@ def _add_cartoon_outline_hull(model: mod_format.ModFile, prefix: str, resources:
 
     bb = mod_format.model_bounds(model)
     height = max(8.0, float(bb[1][1] - bb[0][1]))
-    world_thickness = float(np.clip(height * 0.0036, 0.038, 0.095))
+    world_thickness = float(np.clip(height * 0.0024, 0.025, 0.065))
     orig_nodes = list(model.nodes)
     existing_names = {n.name for n in model.nodes}
     for node in orig_nodes:
@@ -458,6 +449,43 @@ def _can_retarget(binds, family_key: str, is_tread: bool) -> bool:
     )
 
 
+def _heat_axe(form):
+    return next((w for w in form.get("held_weapons", ()) if w["role"] == "melee"
+                 and w["model_path"].replace("\\", "/").lower().endswith("/heathawk.model")), None)
+
+
+def _fit_ready_grip(form, stock_mod, stock_ani, stock_raw, model, binds, tracks):
+    """Transfer the animated axe's shaft and cutting plane, keeping the new grip at the hand."""
+    if not stock_raw or stock_raw[0x248] != 1:
+        return tracks
+    axe = _heat_axe(form)
+    if not axe:
+        return tracks
+    displayed = mod_format.decode_wstr(stock_raw[0x326:0x326 + 300])[0].lower().split(";")
+    ref = next((n for n in stock_mod.nodes if n.mesh and n.name.lower() in displayed), None)
+    parent = next((n for n in model.nodes if n.name.casefold() == axe["socket"].casefold()), None)
+    if ref is None or parent is None or parent.parent < 0 or ref.vertex_format != mod_format.VF_POS_NORMAL_UV:
+        return tracks
+    # Infer the two signed principal axes of the reference mesh in its own
+    # bind frame. The source grip extends along +X and its edge faces -Z.
+    xyz = np.frombuffer(ref.mesh.vertex_data, dtype=np.float32).reshape(-1, 8)[:, :3]
+    axes = np.argsort(np.ptp(xyz, axis=0))[::-1]
+    shaft, edge = (np.eye(3)[k] * (1 if xyz[:, k].max() > -xyz[:, k].min() else -1)
+                   for k in axes[:2])
+    basis = np.stack((shaft, np.cross(shaft, edge), -edge))
+    baked = ani_format.build_ani(binds, tracks, num_frames=stock_ani.num_frames)
+    keys = []
+    for frame in range(stock_ani.num_frames + 1):
+        stock_pose = _evaluate_pose_worlds(stock_mod, stock_ani, frame)
+        target_pose = _evaluate_pose_worlds(model, baked, frame)
+        local = basis @ stock_pose[ref.index][:3, :3] @ np.linalg.inv(target_pose[parent.parent][:3, :3])
+        q = _quat_from_row_matrix(local)
+        if keys and np.dot(q, keys[-1][1]) < 0:
+            q = tuple(-v for v in q)
+        keys.append((frame / ani_format.FPS, q))
+    return {**tracks, parent.name: replace(tracks[parent.name], rotation=keys)}
+
+
 def _presentation_motion(
     action_name: str, states: dict[str, str], stock_mod: mod_format.ModFile,
     baseline: Baseline | None, can_retarget: bool,
@@ -578,7 +606,7 @@ def _pick_clip_for_action(
         if low.endswith("_02"):
             return first_present("Booster_Ing", "QuickBooster_Front") or idle
         return first_present("Landing_00", "Booster_End", "Jump_End", "Booster_Ing") or idle
-    if "jump" in low:
+    if "jump" in low and not low.startswith("atk"):
         if low.endswith("_01") or "start" in low:
             return first_present("Jump_Start", "Jump_Up", "Jump", "Booster_Ing") or idle
         if low.endswith("_03") or "down" in low:
@@ -604,7 +632,7 @@ def _pick_clip_for_action(
 
         b = _attack_binding(low, weapon_bindings or {})
         is_ranged = (b.get("range_type", 1) >= 2) if b is not None else low.startswith(("atk02", "atk03"))
-        slot = int(low[4]) if re.match(r"atk0[1-9]", low) else None
+        slot = (b or {}).get("source_slot", int(low[4]) if re.match(r"atk0[1-9]", low) else None)
         if is_ranged:
             if slot in (3, 4):
                 direction = next((d for d in ("left", "right", "back") if d in low), "front")
@@ -735,6 +763,35 @@ def _detect_audio_traits(family_key: str, source_sounds: list[str] | None = None
     is_hover = any(k in fk for k in ("dom", "apsaras", "ball", "flag", "enact", "hellion", "aegis_ma", "kyrios_ma")) or "911_hover" in joined
     is_gn = any(k in fk for k in ("exia", "dynames", "kyrios", "virtue", "nadleeh", "astraea", "00", "0_gundam", "gn_")) or "914_gnboost" in joined
     return is_tread, is_hover, is_gn
+
+
+def _bind_attack_variants(stock, unit_raw: bytes, bindings: dict[int, dict]) -> dict[int, dict]:
+    """Identify alternate attack banks only from unique native attachment names."""
+    owners = defaultdict(set)
+    for slot in bindings:
+        offset = 0x902 + (slot - 1) * 200
+        names = mod_format.decode_wstr(unit_raw[offset:offset + 200])[0]
+        for name in names.split(";"):
+            if name.strip():
+                owners[name.strip().casefold()].add(slot)
+    candidates = defaultdict(set)
+    for anim in stock.animations:
+        match = re.match(r"atk0([1-9])(?:_|$)", anim.name, re.I)
+        if not match or int(match[1]) in bindings or not anim.events:
+            continue
+        for fr, records in anim.events.frames:
+            if fr < 0:
+                continue
+            for rec in records:
+                if len(rec) == 172 and struct.unpack_from("<i", rec, 4)[0] == 6:
+                    socket = mod_format.decode_wstr(rec[44:])[0].strip().casefold()
+                    candidates[int(match[1])].update(owners.get(socket, ()))
+    resolved = dict(bindings)
+    for bank, slots in candidates.items():
+        if len(slots) == 1:
+            slot = next(iter(slots))
+            resolved[bank] = dict(bindings[slot], source_slot=slot)
+    return resolved
 
 
 def _attack_binding(action: str, bindings: dict[int, dict]) -> dict | None:
@@ -899,7 +956,7 @@ def _retarget_events(
     low = action_name.lower()
     strip_particles = low.startswith(_NON_PARTICLE_ACTION_PREFIXES) or low == "global_script"
     binding = _attack_binding(low, weapon_bindings)
-    color = (binding or {}).get("color") or theme_color
+    color = (binding or {}).get("event_color") or (binding or {}).get("color") or theme_color
 
     new_resources: list[tuple[int, bytes]] = []
     old_to_new_idx: dict[int, int] = {}
@@ -909,7 +966,9 @@ def _retarget_events(
         if kind == ZFX_TYPE:
             if strip_particles:
                 continue
-            use_muzzle = low.startswith(("atk02", "atk03", "atk04")) and binding and binding.get("muzzle_fx") and Path(orig_path).name in ("0199.zfx", "0103.zfx")
+            use_muzzle = binding and binding.get("muzzle_fx") and Path(orig_path).name in (
+                "0199.zfx", "0103.zfx", "0067.zfx",
+            )
             if use_muzzle:
                 target_zfx = binding["muzzle_fx"]
             elif baseline is not None and index is not None and overlay is not None and orig_path:
@@ -974,7 +1033,7 @@ def _retarget_events(
                 old_ridx = int(round(w2f)) if math.isfinite(w2f) else 0
                 if old_ridx not in old_to_new_idx:
                     continue
-                if w1 == 6 and allow_single_muzzle_only and low.startswith(("atk02", "atk03", "atk04")):
+                if w1 == 6 and allow_single_muzzle_only and binding and binding.get("range_type", 1) >= 2:
                     ev_nm = ev[44:172].decode("utf-16-le", "ignore").split("\0", 1)[0].strip().lower()
                     is_non_muzzle = any(
                         tok in ev_nm
@@ -2327,8 +2386,8 @@ def _attach_unit_equipment(
             if role_tag == "melee" and melee_rot_info is not None and primary_melee_emitter_idx is None:
                 primary_melee_emitter_idx, primary_melee_blade_dir = melee_rot_info
                 primary_melee_sock_idx = sock_idx
-        except Exception:
-            continue
+        except Exception as exc:
+            raise ValueError(f"Cannot attach {role_tag} at {target_sock}: {mp}") from exc
 
     melee_att_dummy: str | None = None
     if primary_melee_mesh_idx is not None and primary_melee_emitter_idx is not None and primary_melee_sock_idx is not None and primary_melee_blade_dir is not None:
@@ -2443,9 +2502,16 @@ def _attach_unit_equipment(
 
     if ranged_primary_muzzle is not None:
         existing_low = {n.name.casefold() for n in model_obj.nodes}
+        source_aliases = {}
+        if stock_raw and len(ranged_muzzle_nodes) > 1:
+            for slot, node in ((1, ranged_muzzle_nodes[0]), (2, ranged_muzzle_nodes[1])):
+                offset = 0x902 + 200 * slot
+                for alias in mod_format.decode_wstr(stock_raw[offset:offset+200])[0].split(";"):
+                    if alias.strip():
+                        source_aliases.setdefault(alias.strip().casefold(), node)
         for anim in model_obj.animations:
             alow = anim.name.lower()
-            if not alow.startswith(("atk02", "atk03", "atk04", "atk0_")) or anim.events is None:
+            if not alow.startswith("atk") or anim.events is None:
                 continue
             for fr, evs in anim.events.frames:
                 if fr < 0:
@@ -2454,11 +2520,11 @@ def _attach_unit_equipment(
                     if len(ev) == 172 and struct.unpack_from("<i", ev, 4)[0] == 6:
                         nm = ev[44:172].decode("utf-16-le", "ignore").split("\0", 1)[0].strip()
                         if _is_ranged_muzzle_event_name(nm) and nm.casefold() not in existing_low:
-                            bind_native_muzzle(model_obj, nm, ranged_primary_muzzle)
+                            bind_native_muzzle(model_obj, nm, source_aliases.get(nm.casefold(), ranged_primary_muzzle))
                             existing_low.add(nm.casefold())
         for tok in stock_att_names:
             if tok.casefold() not in existing_low and _is_ranged_muzzle_event_name(tok):
-                bind_native_muzzle(model_obj, tok, ranged_primary_muzzle)
+                bind_native_muzzle(model_obj, tok, source_aliases.get(tok.casefold(), ranged_primary_muzzle))
                 existing_low.add(tok.casefold())
 
     # Provide a valid forward-oriented fallback muzzle dummy when a unit has no external r0 rifle mesh
@@ -2606,7 +2672,7 @@ def _compile_rigged_form(
     is_tread, is_hover, is_gn = _detect_audio_traits(family_key, form.get("source_sounds"))
 
     xml_path = form["source_model_path"] + "_data\\materials.xml"
-    authored = _xml_materials(index, xml_path, use_authored_ambient=False) if index.resolve(xml_path) else {}
+    authored = _xml_materials(index, xml_path, use_authored_ambient=True) if index.resolve(xml_path) else {}
     _safe_resolve_materials(mesh, authored, index)
     resources: dict[str, bytes] = {}
     prefix = form["short_prefix"]
@@ -2817,6 +2883,8 @@ def _compile_rigged_form(
                 rt_1st, nf_1st = _get_retargeted(ref_m, st_a, sa_low)
                 if state_role != "combat":
                     rt_1st = _clamp_pedestal_tracks(rt_1st, wait_tracks)
+                if state_role == "choice":
+                    rt_1st = _fit_ready_grip(form, ref_m, st_a, stock_raw, model_obj, binds, rt_1st)
                 ani_obj = ani_format.build_ani(binds, rt_1st, num_frames=nf_1st)
                 clip_ani_blobs[cache_key] = (ani_format.serialize_ani(ani_obj), ani_obj.num_frames)
             # If falling back from exotic stock_mod (e.g. wing boosters 13..20) onto 0209.mod boost/jump, use 0209's clean events
@@ -3081,7 +3149,7 @@ def _compile_static_stock_rig_form(
     carrier.mesh_count = None
 
     xml_path = form["source_model_path"] + "_data\\materials.xml"
-    authored = _xml_materials(index, xml_path, use_authored_ambient=False) if index.resolve(xml_path) else {}
+    authored = _xml_materials(index, xml_path, use_authored_ambient=True) if index.resolve(xml_path) else {}
     _safe_resolve_materials(mesh, authored, index)
     resources: dict[str, bytes] = {}
     prefix = form["short_prefix"]
@@ -3530,6 +3598,7 @@ def compile_full_roster(
                 })
 
             theme_color = next(iter(weapon_bindings.values()), {}).get("color", "pink")
+            weapon_bindings = _bind_attack_variants(stock_mod, stock_raw, weapon_bindings)
 
             mode_used = ""
             has_blend_roots = False
@@ -3587,7 +3656,8 @@ def compile_full_roster(
                                     if tv in overlay_blobs:
                                         form_resources[tv] = overlay_blobs[tv]
 
-            sword_tex_vpath = f"txrs/sd2swd_{theme_color}.txr"
+            trail = "hawk" if _heat_axe(fm) else theme_color
+            sword_tex_vpath = f"txrs/sd2swd_{trail}.txr"
             if sword_tex_vpath in overlay_blobs:
                 form_resources[sword_tex_vpath] = overlay_blobs[sword_tex_vpath]
 
@@ -3727,7 +3797,7 @@ def compile_full_roster(
                 struct.pack_into("<H", ubuf, 0xF42, 90)
             if struct.unpack_from("<I", ubuf, 0xF48)[0] == 0:
                 struct.pack_into("<II", ubuf, 0xF44, 0x00AD5AE1, 0x7FFFFFFF)
-            _wchar(ubuf, 0xF4C, 100, f"txrs\\sd2swd_{theme_color}.txr")
+            _wchar(ubuf, 0xF4C, 100, sword_tex_vpath.replace("/", "\\"))
             _wchar(ubuf, 0x1162, 100, "R13;L13")
 
             if mode_used == "rigged":

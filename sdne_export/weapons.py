@@ -29,6 +29,17 @@ def _filter_weapon_submeshes(mesh, role_tag: str):
             hold_mats.add(mi)
         elif "blade" in ml:
             active_blade_mats.add(mi)
+    # On a physical axe blade_hold is the metal blade carrier, not an
+    # alternate folded weapon. The glowing edge does not touch the shaft.
+    if role_tag in ("melee", "melee_dual"):
+        names = {n.casefold() for n in mesh.material_names}
+        hold_mats = {
+            i for i in hold_mats if not (
+                mesh.material_names[i].casefold().endswith("/blade_hold")
+                and mesh.material_names[i].casefold().removesuffix("_hold") in names
+                and mesh.material_names[i].casefold().rsplit("/", 1)[0] + "/grip_stick" in names
+            )
+        }
     if role_tag == "stowed_saber":
         drop_mats = active_blade_mats if (hold_mats and active_blade_mats) else set()
     else:
@@ -87,7 +98,7 @@ def compile_weapon_model(
     else:
         authored = _xml_materials(
             index, material_xml,
-            use_authored_ambient=native_material_colours and not toon_enhance,
+            use_authored_ambient=native_material_colours,
         )
     textures, colours = _material_paths(
         mesh, index, resources, prefix, authored,
@@ -98,6 +109,10 @@ def compile_weapon_model(
     basis = np.eye(4)
     basis[:3, :3] = AXIS * scale
     emission = emit_rigid_model(mesh, skeleton, basis, textures, (), material_colours=colours)
+    if authored and native_material_colours and toon_enhance:
+        from .emission import authored_slots, apply_emission
+        slots = authored_slots(emission.carrier, index, [(raw, material_xml)])
+        apply_emission(emission.carrier, index, slots)
     model_path = f"mdrs/{prefix}.mod"
     native = resources[model_path] = mod_format.serialize(emission.carrier)
     if mod_format.serialize(mod_format.parse(native)) != native:

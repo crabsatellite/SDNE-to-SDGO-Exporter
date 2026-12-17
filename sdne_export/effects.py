@@ -172,7 +172,8 @@ def inspect_layer_dynamics(raw: bytes, start: int, end: int, descriptor_version:
     }
 
 
-def inspect_particle(index: AssetIndex, logical_name: str, *, include_dynamics: bool = False) -> dict:
+def inspect_particle(index: AssetIndex, logical_name: str, *, include_dynamics: bool = False,
+                     resolve_resources: bool = True) -> dict:
     """Validate supported descriptor prefixes against the source layer count.
 
     Dynamics are optional. When requested, keep the still-undecoded bitmap
@@ -225,7 +226,9 @@ def inspect_particle(index: AssetIndex, logical_name: str, *, include_dynamics: 
                 continue
             if limit <= end and name and name.casefold().endswith((".dds", ".vm", ".vmesh", ".shaderlib")):
                 references.add(name)
-        layer["resource_references"] = [_resolve_relative(index, source, path) for path in sorted(references)]
+        layer["resource_references"] = (
+            [_resolve_relative(index, source, path) for path in sorted(references)] if resolve_resources else []
+        )
         layer["bytes_to_next_layer_or_file_end"] = end - start
         layer["sha256_to_next_layer_or_file_end"] = sha256(raw[start:end]).hexdigest()
         if include_dynamics:

@@ -608,6 +608,7 @@ def _clone_donor_zfx(
     tex_prefix: str,
     dds_by_emitter: dict[int, tuple[bytes, tuple[int, int, int, int] | None]],
     model_bytes: tuple[str, bytes] | dict[int, tuple[str, bytes]] | None = None,
+    *, layer_tints: tuple[tuple[float, float, float], ...] = (),
 ) -> bytes:
     donor_raw = baseline.read(donor_path)
     tc = texture_carriers(donor_raw)
@@ -621,7 +622,8 @@ def _clone_donor_zfx(
         target_vpath = f"txrs/{target_leaf}"
         if target_vpath not in overlay:
             dds_raw, crop_box = dds_by_emitter.get(ei) or next(iter(dds_by_emitter.values()))
-            overlay[target_vpath] = _dds_to_lossless_png_txr(dds_raw, tint, crop_box=crop_box)
+            applied = layer_tints[min(ei, len(layer_tints) - 1)] if layer_tints else tint
+            overlay[target_vpath] = _dds_to_lossless_png_txr(dds_raw, applied, crop_box=crop_box)
         txr_map[ei] = target_leaf
     model_leaf: str | dict[int, str] | None = None
     if isinstance(model_bytes, dict):
@@ -633,7 +635,28 @@ def _clone_donor_zfx(
         model_vpath, mraw = model_bytes
         overlay[model_vpath] = mraw
         model_leaf = model_vpath.split("/", 1)[1]
-    return rewrite_zfx_carriers(donor_raw, txr_map, model_leaf=model_leaf)
+    rewritten = rewrite_zfx_carriers(donor_raw, txr_map, model_leaf=model_leaf)
+    if layer_tints and donor_path == "fxrs/0067.zfx":
+        # The flash texture already carries the layer colour. The stock
+        # emitter multiplies it again by RGB min/max pairs. Keep the native
+        # brightness per layer and remove only that second hue.
+        rewritten = _neutral_flash_multiplier(rewritten)
+    return rewritten
+
+
+def _neutral_flash_multiplier(raw: bytes) -> bytes:
+    info = texture_carriers(raw)
+    layers = info["textures"]
+    if info["version"] != 5 or len(layers) != 3 or any(x["emitter_type"] != 1 for x in layers):
+        raise ValueError("Unexpected ballistic flash layout")
+    result = bytearray(raw)
+    for layer, expected in zip(layers, ((.8, .5, .3), (.6, .4, .2), (1., .7, .4)), strict=True):
+        at = layer["offset"] - 4 + 278
+        values = struct.unpack_from("<6f", raw, at)
+        if not all(abs(channel - expected[i // 2]) <= 1e-5 for i, channel in enumerate(values)):
+            raise ValueError("Unexpected ballistic flash channel ranges")
+        struct.pack_into("<6f", result, at, *([max(expected)] * 6))
+    return bytes(result)
 
 
 def _extract_vpfx_dds_pool(index: AssetIndex, vpfx_paths: list[str]) -> dict[str, bytes]:
@@ -650,6 +673,16 @@ def _extract_vpfx_dds_pool(index: AssetIndex, vpfx_paths: list[str]) -> dict[str
                 if lp.lower().endswith(".dds") and lp not in pool and index.resolve(lp):
                     pool[lp] = index.read(lp)
     return pool
+
+
+def _particle_tints(index, name: str) -> tuple[tuple[float, float, float], ...]:
+    """Read the RGB channels of enabled Vision layers, preserving authored order."""
+    info = inspect_particle(index, name, include_dynamics=True, resolve_resources=False)
+    return tuple(
+        tuple(((layer["dynamics"]["lighting"]["modcolor_wire_u32"] >> bit) & 255) / 255
+              for bit in (0, 8, 16))
+        for layer in info["layers"] if layer["enabled"]
+    )
 
 
 def build_particle_and_audio_bank(
@@ -735,29 +768,34 @@ def build_particle_and_audio_bank(
             },
         )
 
+    # Model paint must not tint ballistic flashes. The native emitters
+    # provide timing and topology, the source layers provide their colours.
+    muzzle_tints = _particle_tints(index, r"Particles\ms\Zaku\MachineGun_Fire01.vpfx")
+    bullet_tints = _particle_tints(index, r"Particles\ms\GunTank\GunTank_Vulcan_Bullet01.vpfx")
+    shot_tints = _particle_tints(index, r"Particles\ms\Zaku\10004_Zakull_Machinegun_Shot01.vpfx")
+    spark_tints = _particle_tints(index, r"Particles\Hit_FX\Eff_Hit_MachineGun_01.vpfx")
     # Ballistic tracer / hit / bazooka smoke / muzzle / solid melee
     overlay["fxrs/sd2fx_mg_tr.zfx"] = _clone_donor_zfx(
         baseline, "fxrs/0549.zfx", overlay, "orange", "sd2fx_gt",
         {0: (dds["bullet_atlas"], None), 1: (dds["spark"], None)},
+        layer_tints=(bullet_tints[0], shot_tints[2]),
     )
     overlay["fxrs/sd2fx_mg_hit.zfx"] = _clone_donor_zfx(
         baseline, "fxrs/0026.zfx", overlay, "orange", "sd2fx_gh",
         {0: (dds["spark"], None), 1: (dds["spark"], None), 2: (dds["flare"], None), 3: (dds["spark"], None)},
+        layer_tints=spark_tints,
     )
     overlay["fxrs/sd2fx_bz_tr.zfx"] = _clone_donor_zfx(
         baseline, "fxrs/0460.zfx", overlay, "orange", "sd2fx_bz",
         {0: (dds["smoke"], (0, 0, 256, 256))},
     )
     overlay["fxrs/sd2fx_mz_gun.zfx"] = _clone_donor_zfx(
-        baseline, "fxrs/0103.zfx", overlay, "orange", "sd2fx_zg",
+        baseline, "fxrs/0067.zfx", overlay, "orange", "sd2fx_zg",
         {
             0: (dds["muzzle"], (0, 0, 64, 64)),
             1: (dds["flare"], None),
             2: (dds["spark"], None),
-            3: (dds["beam_glow"], None),
-            4: (dds["flare"], None),
-            5: (dds["flare"], None),
-        },
+        }, layer_tints=muzzle_tints,
     )
     overlay["fxrs/sd2fx_ml_std.zfx"] = _clone_donor_zfx(
         baseline, "fxrs/0081.zfx", overlay, "orange", "sd2fx_mo",
@@ -765,7 +803,8 @@ def build_particle_and_audio_bank(
     )
 
     # Sword swing ribbon textures (Unit record @0xF4C, flipped 180 deg to match stock 0767.txr)
-    for color, tint in COLORS.items():
+    axe_tint, = _particle_tints(index, r"Particles\ms\Zaku\Zaku_Slash01.vpfx")
+    for color, tint in {**COLORS, "hawk": axe_tint}.items():
         overlay[f"txrs/sd2swd_{color}.txr"] = _dds_to_lossless_png_txr(
             dds["sword_ribbon"], tint, rotate_deg=180, force_opaque_alpha=True, desaturate=True,
         )
@@ -840,7 +879,7 @@ def remap_stock_event_zfx(
     tc = texture_carriers(donor_raw)
     mod_stems = {Path("mdrs/" + r["literal"].lower()).stem for r in tc["models"] if r["literal"]}
 
-    is_dust = stem in {"0028", "0080"} or "walk" in act_low or "run" in act_low or "land" in act_low
+    is_dust = stem in {"0028", "0080"} or act_low.startswith(("walk", "run", "land"))
     is_ring = stem in {"0108", "0155"}
     is_booster = (
         stem in {"0024", "0089", "0340"}
@@ -852,6 +891,8 @@ def remap_stock_event_zfx(
         "0272", "0349", "0490", "1054", "1797", "2154", "2155",
     } or act_low == "global_script"
     is_muzzle = stem in {"0065", "0067", "0103", "0199"}
+    if is_muzzle:
+        is_dust = is_booster = False
     is_melee_slash = stem in {"0033", "0401"} or "atk01" in act_low or "atk04" in act_low
 
     suffix = "n" if is_dust else c_code
@@ -907,7 +948,9 @@ def remap_stock_event_zfx(
             return _dds_to_lossless_png_txr(src, tint, force_opaque_alpha=opaque, desaturate=True)
         if is_muzzle:
             src = index.read(SD2_DDS_SOURCES["flash_clean" if ei == 0 else "flare_clean"])
-            return _dds_to_lossless_png_txr(src, tint, force_opaque_alpha=opaque)
+            warm = _particle_tints(index, r"Particles\ms\Zaku\MachineGun_Fire01.vpfx") if color == "orange" else ()
+            flash = warm[min(ei, len(warm) - 1)] if warm else tint
+            return _dds_to_lossless_png_txr(src, flash, force_opaque_alpha=opaque)
         if is_melee_slash:
             if ei == 0:
                 return _dds_to_lossless_png_txr(
@@ -1264,6 +1307,7 @@ def weapon_patch_targets(
 
     return {
         "sound_class": arch,
+        "event_color": "orange" if arch in ("launcher", "cannon", "machine_gun", "railgun") else color,
         "preserve_native_audio": arch not in _DEFAULT_AUDIO and fire_sfx == native_fire,
         "color": color,
         "z164": z164,

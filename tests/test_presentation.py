@@ -12,6 +12,8 @@ from sdne_export import animation_events as source
 from sdne_export import full_roster_compiler as compiler
 from sdne_export import particle_port as sounds
 from sdne_export import retarget_1stgen as stock
+from sdne_export.model import Mesh, Submesh
+from sdne_export.weapons import _filter_weapon_submeshes
 
 
 def text(s):
@@ -246,3 +248,62 @@ class WeaponAudio(unittest.TestCase):
         restored = mod.parse(mod.serialize(model))
         mod.validate(restored)
         self.assertEqual(audio.inspect_mod_sound_events(restored)["win"], plays(events))
+
+
+class EquipmentPresentation(unittest.TestCase):
+    def test_physical_edge_support_is_kept_but_folded_geometry_is_not(self):
+        names = ["tool/grip_stick", "tool/blade", "tool/blade_hold", "tool/folded"]
+        mesh = Mesh([], None, None, (0, 1, 2) * 4,
+                    [Submesh(i * 3, 3, 0, 3, i, None) for i in range(4)],
+                    None, (), 0, [()] * 4, names)
+        active = _filter_weapon_submeshes(mesh, "melee")
+        self.assertEqual([s.material for s in active.submeshes], [0, 1, 2])
+        self.assertEqual([s.material for s in _filter_weapon_submeshes(mesh, "stowed_saber").submeshes],
+                         [0, 2, 3])
+
+    def test_material_tint_preserves_hue_and_emission(self):
+        colour = (0.4, 0.6, 0.3, 1.0)
+        glow = (1., 0.85, 0.2, 1.)
+        def mats(cls):
+            return [cls(diffuse=colour, ambient=(.43, .43, .43, 1.)), cls(emissive=glow)]
+        model = mod.ModFile(materials=mats(mod.Material), kudiz_materials=mats(mod.KudizMaterial))
+        compiler._apply_cel_armor_lighting(model)
+        for body, edge in (model.materials, model.kudiz_materials):
+            self.assertEqual(body.diffuse, colour)
+            self.assertAlmostEqual(body.ambient[1] / body.ambient[2], 2.)
+            self.assertEqual(edge.emissive, glow)
+
+    def test_extra_bank_matches_attachment_and_jump_keeps_attack(self):
+        slot3 = {"range_type": 2, "sound_class": "launcher"}
+        rec = struct.pack("<iif8i", -1, 6, 0., *([0] * 8)) + mod.encode_wstr("Launcher", 128)
+        events = mod.FrameEvents(resources=[], frames=[(5, [rec])])
+        anim = mod.Animation(name="atk05_stay", anim_file="test.ani", events=events, events_flag=1)
+        unit = bytearray(4976)
+        unit[0x902+400:0x902+600] = mod.encode_wstr("launcher", 200)
+        bindings = compiler._bind_attack_variants(mod.ModFile(animations=[anim]), bytes(unit), {3: slot3})
+        self.assertEqual(bindings[5]["source_slot"], 3)
+        clips = dict.fromkeys(("Idle_01", "Jump_Up", "RangeAtk_01_Front"))
+        self.assertEqual(compiler._pick_clip_for_action("atk05_jump", clips, bindings), "RangeAtk_01_Front")
+        unit[0x902+200:0x902+400] = mod.encode_wstr("launcher", 200)
+        self.assertNotIn(5, compiler._bind_attack_variants(
+            mod.ModFile(animations=[anim]), bytes(unit), {2: {}, 3: slot3},
+        ))
+
+    def test_source_particle_channel_order(self):
+        fields = {"lighting": {"modcolor_wire_u32": 0xFF8ACDFF}}
+        layers = [{"dynamics": fields, "enabled": b} for b in (False, True)]
+        with patch.object(sounds, "inspect_particle", return_value={"layers": layers}):
+            self.assertEqual(sounds._particle_tints(None, "fixture.vpfx"), ((1., 205/255, 138/255),))
+
+    def test_muzzle_removes_second_tint_only_on_the_known_layout(self):
+        raw = bytearray(1800)
+        layers = [{"offset": 4 + 600*i, "emitter_type": 1} for i in range(3)]
+        for row, (r, g, b) in zip(layers, ((.8, .5, .3), (.6, .4, .2), (1., .7, .4)), strict=True):
+            struct.pack_into("<6f", raw, row["offset"]+274, r, r, g, g, b, b)
+        with patch.object(sounds, "texture_carriers", return_value={"version": 5, "textures": layers}):
+            out = sounds._neutral_flash_multiplier(bytes(raw))
+            for row in layers:
+                self.assertEqual(len(set(struct.unpack_from("<6f", out, row["offset"]+274))), 1)
+            struct.pack_into("<f", raw, 278, .1)
+            with self.assertRaises(ValueError):
+                sounds._neutral_flash_multiplier(bytes(raw))
